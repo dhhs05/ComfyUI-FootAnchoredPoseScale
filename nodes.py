@@ -374,6 +374,23 @@ def _scale_keypoint_list(kps, xf, yf, scale, width, height):
     return _from_pixels(scaled, width, height, norm)
 
 
+def _remap_person_canvas(person, src_w, src_h, dst_w, dst_h):
+    """Vector-remap all keypoint channels from (src_w, src_h) to (dst_w, dst_h) without raster blur."""
+    if src_w == dst_w and src_h == dst_h:
+        return person
+    sx = float(dst_w) / max(1.0, float(src_w))
+    sy = float(dst_h) / max(1.0, float(src_h))
+    out = copy.deepcopy(person)
+    for key in ("pose_keypoints_2d", "face_keypoints_2d", "hand_left_keypoints_2d", "hand_right_keypoints_2d"):
+        kps = out.get(key)
+        if not kps:
+            continue
+        pts, norm = _to_pixels(kps, src_w, src_h)
+        remapped = [(x * sx, y * sy, c) for (x, y, c) in pts]
+        out[key] = _from_pixels(remapped, dst_w, dst_h, norm)
+    return out
+
+
 def _render_openpose_frame(people, width, height, draw_body=True, draw_hand=True, draw_face=True):
     canvas = np.zeros((height, width, 3), dtype=np.uint8)
     stickwidth = max(2, int(round(min(width, height) / 180.0)))
@@ -963,14 +980,19 @@ class FootAnchoredPoseAndMaskScale:
                 elif other_people == "keep_unscaled":
                     kept_people.append(person)
 
+            # Vector-remap to target_mask dimensions (mw, mh) when a mask is connected
+            # so scaled_pose_image matches MVEx_SubjectCrop's exact (H, W) with crisp lines
+            out_w, out_h = (mw, mh) if mask_np is not None else (w, h)
+            render_people = [_remap_person_canvas(p, w, h, out_w, out_h) for p in kept_people]
+
             # Strip helper keys on POSE_KEYPOINT output for strict downstream compatibility
             clean_people = []
-            for p in kept_people:
+            for p in render_people:
                 clean_p = {k: v for k, v in p.items() if k not in ("track_id", "bbox")}
                 clean_people.append(clean_p)
-            out_kps.append({"canvas_width": w, "canvas_height": h, "people": clean_people})
+            out_kps.append({"canvas_width": out_w, "canvas_height": out_h, "people": clean_people})
 
-            rgb = _render_openpose_frame(kept_people, w, h, draw_body=draw_body, draw_hand=draw_hand, draw_face=draw_face)
+            rgb = _render_openpose_frame(render_people, out_w, out_h, draw_body=draw_body, draw_hand=draw_hand, draw_face=draw_face)
             out_pose_frames.append(rgb.astype(np.float32) / 255.0)
 
             # Synced foot-anchored affine mask warp
