@@ -1,0 +1,10 @@
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+.DS_Store
+Thumbs.db
+*.mp4
+*.mov
+*.exr
+*.png
