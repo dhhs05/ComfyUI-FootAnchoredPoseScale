@@ -1,29 +1,45 @@
-# ComfyUI-FootAnchoredPoseScale (3-Node Pose Tracker & Foot-Anchored Scaler)
+# ComfyUI-FootAnchoredPoseScale (6-Node Pose Tracker, Scaler & Sectional Body Masking Suite)
 
-A 3-node, AusBoss-styled ComfyUI VFX suite for **persistent multi-person pose tracking**, **color-coded ID preview** (just like `SAM3_VideoTrack → SAM3_TrackPreview → SAM3_TrackToMask`), and **foot-anchored pose & synced mask scaling** with zero extra AI model downloads.
+A 6-node, AusBoss-styled ComfyUI VFX suite for **persistent multi-person pose tracking**, **color-coded ID preview**, **foot-anchored pose & synced mask scaling**, **elbow-anchored limb splitting**, **14-zone full-body sectional masking**, and **zero-click auto best-frame SeC-4B point seeding** — with interactive SVG controls, full hover tooltips, and zero extra AI model downloads.
 
 ## Nodes Included
-1. **`PoseTrackAssignIDs`**: Converts frame-by-frame `DWPreprocessor` (`POSE_KEYPOINT`) into cached `POSE_TRACK_DATA` with persistent IDs (`0, 1, 2...`) using OKS joint distance + BBox IoU + scale consistency + optional torso HSV color Re-ID + optimal 1-to-1 assignment + occlusion patience.
-2. **`PoseTrackPreview`**: Renders color-coded skeletons, bounding boxes, and readable `ID 0` / `ID 1` / `ID 2` badges directly over your source video (plus `track_summary` text for `AUSBOSS_NODES_ShowText`).
-3. **`FootAnchoredPoseAndMaskScale`**: Selects the exact person by `person_indices` (e.g., `"1"` or `"0, 1"`) or clip-wide `auto_mask` vote, scales ONLY that character around their temporally-smoothed planted foot (`max(y_LAnkle, y_RAnkle)`), re-renders crisp native OpenPose RGB (`only_target` or `keep_unscaled`), and outputs the synced `Dilate(M_orig ∪ Warp(M_orig)) \ M_occluder` mask.
+1. **`PoseTrackAssignIDs`** *(Pose Track Assign IDs)*: Converts frame-by-frame `DWPreprocessor` (`POSE_KEYPOINT`) into cached `POSE_TRACK_DATA` with persistent IDs (`0, 1, 2...`) using OKS joint distance + BBox IoU + scale consistency + optional torso HSV color Re-ID + optimal 1-to-1 assignment + occlusion patience.
+2. **`PoseTrackPreview`** *(Pose Track Preview)*: Renders color-coded skeletons, bounding boxes, and readable `ID 0` / `ID 1` / `ID 2` badges over your source video (plus `track_summary` text for `ShowText`).
+3. **`FootAnchoredPoseAndMaskScale`** *(Foot-Anchored Pose & Mask Scale)*: Selects the target person by `person_indices` or clip-wide `auto_mask` vote, scales ONLY that character around their temporally smoothed planted foot (`max(y_LAnkle, y_RAnkle)`), supports double-click custom scale (`0.00` = no-scale passthrough + occluder subtraction, up to `5.00×`), `mask_anchor` (`mask_center` / `mask_bottom` / `pose_anchor`), `mask_mode` (`replace_scaled` / `union_regen`), and post-dilation `occluder_mask` subtraction.
+4. **`AnatomicalLimbSplitMask`** *(Anatomical Limb Split Mask (Elbow))*: Splits an arm or full-body mask dynamically at the temporally smoothed **elbow angle-bisector crease plane** into `upper_arm_mask`, `forearm_mask`, `elbow_seam_band_mask`, and a color-coded `debug_overlay`. Uses bone-capsule disambiguation (handles tightly curled/bent arms without slicing torso or opposite limbs), axial **cosine overlap feathering** (`16–32 px` eliminates elbow seams), and two scope modes (`keep_in_upper` exact partition of unity for full-body masks, or `arms_only` for isolated bicep-peak headroom expansion).
+5. **`AnatomicalBodyZoneMask`** *(Anatomical Body Zone Mask (14-Zone))*: Partitions any full-body mask across **14 anatomical zones** (`head`, `neck`, `chest`, `abs`, `l/r_upper_arm`, `l/r_forearm`, `l/r_hand`, `l/r_thigh`, `l/r_calf`) using an **interactive clickable Body-Map SVG** with 1-click presets (`Torso + Biceps`, `Upper Body`, `Biceps Only`, `No Head / Hands`, `All 14 Zones`). Computes smooth softmax Voronoi signed-distance partitions across all 14 temporally smoothed capsules/quads (`selected_mask + excluded_mask == body_mask` in `soft_partition` mode, zero gaps) and includes localized **`upper_arm_extra_px`** (`Bicep Extra`) to dilate ONLY included upper arms for curled-bicep peak headroom without expanding face, forearms, or chest accessories.
+6. **`PoseToSectionalPoints`** *(Pose to Sectional Points (SeC-4B Auto-Seed))*: Zero-click auto-seeder for **`SeCVideoSegmentation` (`SeC-4B`)**. Click zones on a 3-state Body-Map SVG (`Left-Click`: **Positive `+` → Negative `−` → Off**; `Right-Click`: toggle **Negative `−`**) to define target vs. holdout zones. In `auto_best_uncrossed` mode, scans the entire clip and picks the cleanest `best_frame_idx` (highest joint confidence, widest separation between `+` and `−` zones so limbs are uncrossed, and lowest keypoint motion blur), drops conflicting negative points closer than `min_clearance_px`, and outputs SeC-ready `positive_points` JSON, `negative_points` JSON, KJNodes `bbox`, `best_frame_idx`, and an annotated `preview_frame`.
 
 ## Install
-### Option 1: Git Clone (Recommended)
+### Option 1: Git Clone
 ```bash
 cd ComfyUI/custom_nodes
 git clone https://github.com/dhhs05/ComfyUI-FootAnchoredPoseScale.git
 ```
 
-### Option 2: Manual Copy
-Copy the `ComfyUI-FootAnchoredPoseScale` folder into `ComfyUI/custom_nodes/`.
-
-Restart ComfyUI — no extra `pip install` required (uses built-in `torch`, `numpy`, and `cv2`).
+### Option 2: Local Dev Copy
+Copy `ComfyUI-FootAnchoredPoseScale` into `ComfyUI/custom_nodes/` and restart ComfyUI — no extra `pip install` required (uses built-in `torch`, `numpy`, and `cv2`).
 
 ## Recommended Wiring
 ```text
 DWPreprocessor (slot 1: POSE_KEYPOINT) ──► PoseTrackAssignIDs (+ optional source video)
                                                ├──► PoseTrackPreview (+ source video) ──► PreviewAnimation
-                                               └──► FootAnchoredPoseAndMaskScale (person_indices = "1")
-                                                        ├── scaled_pose_image  ──► MiniMaxH3ReferenceToVideo (ref_video_0)
-                                                        └── scaled_regen_mask  ──► MVEx_SubjectCrop (masks)
+                                               ├──► FootAnchoredPoseAndMaskScale (person_indices = "0")
+                                               │        ├── scaled_pose_image  ──► MiniMaxH3ReferenceToVideo (ref_video_0)
+                                               │        └── scaled_regen_mask  ──► MVEx_SubjectCrop (masks)
+                                               ├──► AnatomicalLimbSplitMask (+ arm_or_body_mask)
+                                               │        ├── upper_arm_mask       ──► Bicep/Torso pass
+                                               │        ├── forearm_mask         ──► Holdout / separate forearm+hand pass
+                                               │        └── elbow_seam_band_mask ──► Elbow seam QC / blend
+                                               ├──► AnatomicalBodyZoneMask (+ full body_mask)
+                                               │        ├── selected_mask        ──► Chosen zones (+ Bicep Extra headroom)
+                                               │        ├── excluded_mask        ──► Exact complement holdout mask
+                                               │        └── joint_seam_band_mask ──► Soft joint-boundary QC
+                                               └──► PoseToSectionalPoints (+ source video)
+                                                        ├── positive_points  ──► SeCVideoSegmentation.positive_points
+                                                        ├── negative_points  ──► SeCVideoSegmentation.negative_points
+                                                        ├── bbox             ──► SeCVideoSegmentation.bbox (optional)
+                                                        ├── best_frame_idx   ──► SeCVideoSegmentation.annotation_frame_idx
+                                                        └── preview_frame    ──► PreviewImage
+                                                        (Tip: set SeCVideoSegmentation tracking_direction = "bidirectional"!)
 ```

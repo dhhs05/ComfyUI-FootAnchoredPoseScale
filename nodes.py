@@ -1,4 +1,5 @@
 import copy
+import json
 import math
 import cv2
 import numpy as np
@@ -234,6 +235,17 @@ def _mask_bbox_and_bottom(mask_2d):
     return [x1, y1, x2, y2], (x_mid, y2)
 
 
+def _mask_centroid(mask_2d):
+    ys, xs = np.where(mask_2d > 0.35)
+    if len(ys) == 0:
+        return None
+    w_pix = mask_2d[ys, xs].astype(np.float64)
+    w_sum = float(w_pix.sum())
+    if w_sum <= 1e-6:
+        return (float(np.mean(xs)), float(np.mean(ys)))
+    return (float(np.sum(xs * w_pix) / w_sum), float(np.sum(ys * w_pix) / w_sum))
+
+
 def _score_person_against_mask(person, mask_2d, width, height, prev_center=None):
     """4-signal VFX score: 3x torso weighting + inside fraction + bbox IoU + temporal proximity."""
     mh, mw = mask_2d.shape
@@ -465,26 +477,141 @@ def _format_track_summary(track_data):
 # ---------------------------------------------------------------------------
 
 class PoseTrackAssignIDs:
+    CATEGORY = "Pose Track & Scale"
+    DESCRIPTION = (
+        "Turns frame-by-frame DWPreprocessor poses into temporally consistent "
+        "person tracks (ID 0, ID 1, ID 2...) so crowd or multi-actor shots "
+        "never swap indices mid-clip. Matches people across frames using "
+        "constant-velocity prediction, normalized skeleton joint distance, "
+        "bounding-box overlap, body-height consistency, and optional torso "
+        "HSV color Re-ID when source images are wired in. Survives brief "
+        "occlusions up to max_lost_frames and filters stray flicker detections "
+        "shorter than min_track_frames. Three ID orderings: largest_first puts "
+        "the biggest foreground person at ID 0, left_to_right orders across "
+        "the frame, and longest_first puts whoever stays visible longest first. "
+        "Tracking runs once and caches POSE_TRACK_DATA, so changing target ID "
+        "or scale downstream skips re-tracking."
+    )
+    SEARCH_ALIASES = [
+        "pose track",
+        "track pose",
+        "dwpose track",
+        "assign ids",
+        "multi person pose",
+        "pose id",
+        "foot scale",
+    ]
+
     @classmethod
     def INPUT_TYPES(cls):
         return {
             "required": {
-                "pose_keypoint": ("POSE_KEYPOINT",),
-                "max_lost_frames": ("INT", {"default": 15, "min": 0, "max": 90, "step": 1}),
-                "min_track_frames": ("INT", {"default": 3, "min": 1, "max": 60, "step": 1}),
-                "match_threshold": ("FLOAT", {"default": 0.65, "min": 0.20, "max": 0.95, "step": 0.05}),
-                "sort_ids_by": (["largest_first", "left_to_right", "longest_first"], {"default": "largest_first"}),
-                "use_color_reid": ("BOOLEAN", {"default": True}),
+                "pose_keypoint": (
+                    "POSE_KEYPOINT",
+                    {
+                        "tooltip": (
+                            "Frame-by-frame POSE_KEYPOINT list from "
+                            "DWPreprocessor (slot 1). Raw detections have "
+                            "unstable person ordering; this node tracks each "
+                            "person into a persistent ID."
+                        )
+                    },
+                ),
+                "max_lost_frames": (
+                    "INT",
+                    {
+                        "default": 15,
+                        "min": 0,
+                        "max": 300,
+                        "step": 1,
+                        "tooltip": (
+                            "How many frames a track stays alive while a "
+                            "person is occluded or briefly missed before "
+                            "closing. Higher values bridge longer crossings; "
+                            "0 closes a track the first frame it disappears."
+                        ),
+                    },
+                ),
+                "min_track_frames": (
+                    "INT",
+                    {
+                        "default": 3,
+                        "min": 1,
+                        "max": 120,
+                        "step": 1,
+                        "tooltip": (
+                            "Minimum total frames a person must appear to "
+                            "keep a track ID. Filters 1-2 frame false "
+                            "positives and background flicker; 1 keeps every "
+                            "detection."
+                        ),
+                    },
+                ),
+                "match_threshold": (
+                    "FLOAT",
+                    {
+                        "default": 0.65,
+                        "min": 0.20,
+                        "max": 0.95,
+                        "step": 0.05,
+                        "tooltip": (
+                            "Maximum matching cost (0 to 1) allowed to link "
+                            "a detection to an existing track. Lower values "
+                            "are stricter and avoid ID swaps when people "
+                            "cross tightly; higher values stay locked through "
+                            "fast camera whips or large jumps."
+                        ),
+                    },
+                ),
+                "sort_ids_by": (
+                    ["largest_first", "left_to_right", "longest_first"],
+                    {
+                        "default": "largest_first",
+                        "tooltip": (
+                            "How clean IDs (0, 1, 2...) are numbered after "
+                            "tracking finishes. largest_first: tallest "
+                            "average skeleton is ID 0 (best for hero "
+                            "foreground actors). left_to_right: ordered from "
+                            "left edge to right edge. longest_first: person "
+                            "on screen for the most frames is ID 0."
+                        ),
+                    },
+                ),
+                "use_color_reid": (
+                    "BOOLEAN",
+                    {
+                        "default": True,
+                        "tooltip": (
+                            "When source images are connected, compares each "
+                            "person's torso HSV clothing color histogram to "
+                            "prevent ID swaps when two people cross paths. "
+                            "Ignored when images is not wired."
+                        ),
+                    },
+                ),
             },
             "optional": {
-                "images": ("IMAGE",),
+                "images": (
+                    "IMAGE",
+                    {
+                        "tooltip": (
+                            "Optional source video batch (same frame count as "
+                            "pose_keypoint). Enables torso color Re-ID so "
+                            "overlapping actors keep distinct IDs through "
+                            "crossings."
+                        )
+                    },
+                ),
             },
         }
 
     RETURN_TYPES = ("POSE_TRACK_DATA", "STRING")
     RETURN_NAMES = ("pose_track_data", "track_summary")
+    OUTPUT_TOOLTIPS = (
+        "Cached multi-person track bundle with persistent IDs and bounding boxes. Wire into Pose Track Preview and Foot-Anchored Pose & Mask Scale.",
+        "Readable line-by-line summary of every tracked ID, its preview color, frame span, average height, and horizontal position.",
+    )
     FUNCTION = "track_poses"
-    CATEGORY = "Pose Track & Scale"
 
     def track_poses(
         self,
@@ -696,26 +823,114 @@ class PoseTrackAssignIDs:
 # ---------------------------------------------------------------------------
 
 class PoseTrackPreview:
+    CATEGORY = "Pose Track & Scale"
+    DESCRIPTION = (
+        "Draws color-coded skeletons, bounding boxes, and readable ID 0 / ID 1 "
+        "/ ID 2 badges over your source video (or a dark canvas when images is "
+        "unwired) so you can confirm which track ID belongs to which person "
+        "before scaling. Toggle Skeleton, BBox, and ID Tags independently, "
+        "adjust overlay Opacity, or pick one or more Highlight Track IDs to "
+        "dim everyone else to 30% for fast verification. Also outputs a "
+        "track_summary text readout for ShowText."
+    )
+    SEARCH_ALIASES = [
+        "pose track preview",
+        "track preview",
+        "pose id preview",
+        "id overlay",
+        "dwpose preview",
+    ]
+
     @classmethod
     def INPUT_TYPES(cls):
         return {
             "required": {
-                "pose_track_data": ("POSE_TRACK_DATA",),
-                "opacity": ("FLOAT", {"default": 0.75, "min": 0.10, "max": 1.00, "step": 0.05}),
-                "show_skeleton": ("BOOLEAN", {"default": True}),
-                "show_bbox": ("BOOLEAN", {"default": True}),
-                "show_id_label": ("BOOLEAN", {"default": True}),
-                "highlight_indices": ("STRING", {"default": ""}),
+                "pose_track_data": (
+                    "POSE_TRACK_DATA",
+                    {
+                        "tooltip": (
+                            "Tracked pose bundle from Pose Track Assign IDs."
+                        )
+                    },
+                ),
+                "opacity": (
+                    "FLOAT",
+                    {
+                        "default": 0.75,
+                        "min": 0.10,
+                        "max": 1.00,
+                        "step": 0.05,
+                        "tooltip": (
+                            "Blend strength of the colored skeleton, box, and "
+                            "ID tag overlay over the background video (1.0 is "
+                            "solid overlay)."
+                        ),
+                    },
+                ),
+                "show_skeleton": (
+                    "BOOLEAN",
+                    {
+                        "default": True,
+                        "tooltip": (
+                            "Draw each person's body limbs and joints in "
+                            "their assigned track color."
+                        ),
+                    },
+                ),
+                "show_bbox": (
+                    "BOOLEAN",
+                    {
+                        "default": True,
+                        "tooltip": (
+                            "Draw a color-coded bounding rectangle around "
+                            "each tracked person."
+                        ),
+                    },
+                ),
+                "show_id_label": (
+                    "BOOLEAN",
+                    {
+                        "default": True,
+                        "tooltip": (
+                            "Draw a high-contrast ID badge (ID 0, ID 1, ...) "
+                            "above each person's bounding box."
+                        ),
+                    },
+                ),
+                "highlight_indices": (
+                    "STRING",
+                    {
+                        "default": "",
+                        "tooltip": (
+                            "Leave empty to show all tracks at full "
+                            "brightness, or enter one or more IDs (e.g. '1' "
+                            "or '0, 2') to emphasize those tracks and dim all "
+                            "others to 30%."
+                        ),
+                    },
+                ),
             },
             "optional": {
-                "images": ("IMAGE",),
+                "images": (
+                    "IMAGE",
+                    {
+                        "tooltip": (
+                            "Optional source video batch to draw the track "
+                            "overlay onto. Without images, renders onto a "
+                            "clean dark slate background."
+                        )
+                    },
+                ),
             },
         }
 
     RETURN_TYPES = ("IMAGE", "STRING")
     RETURN_NAMES = ("preview_images", "track_summary")
+    OUTPUT_TOOLTIPS = (
+        "Preview video batch with color-coded skeletons, bounding boxes, and ID badges. Wire into PreviewAnimation.",
+        "Readable list of all tracked IDs with their colors, frame counts, average heights, and x-positions. Wire into ShowText.",
+    )
     FUNCTION = "render_preview"
-    CATEGORY = "Pose Track & Scale"
 
     def render_preview(
         self,
@@ -809,33 +1024,256 @@ class PoseTrackPreview:
 # ---------------------------------------------------------------------------
 
 class FootAnchoredPoseAndMaskScale:
+    CATEGORY = "Pose Track & Scale"
+    DESCRIPTION = (
+        "Scales a single tracked person's OpenPose skeleton and synced mask "
+        "without disturbing other people in the shot. Pick the target by "
+        "Track ID (e.g. '0', '1', or '0, 1') or auto_mask (clip-wide majority "
+        "vote against target_mask). Choose only_target for a clean single-person "
+        "skeleton, or keep_unscaled to leave other actors at 1.00x. Skeleton "
+        "ground anchors: planted_ankle (lowest ankle, stops walking bounce), "
+        "mask_bottom, or virtual_torso_waist_up (when legs are out of frame). "
+        "Mask positioning: mask_center scales target_mask in-place on the exact "
+        "face or body part it came from, mask_bottom pins the bottom edge (feet "
+        "or waist) and grows upward, and pose_anchor follows the scaled "
+        "skeleton 1:1. Mask mode defaults to replace_scaled (replaces the input "
+        "mask cleanly with zero ghost overlap) or optional union_regen. "
+        "Double-click Scale to type 0 (no-scale passthrough: keeps exact 1:1 "
+        "pose & target_mask while still applying ID isolation, optional Dilate, "
+        "and occluder_mask subtraction) or any custom scale up to 5.00x."
+    )
+    SEARCH_ALIASES = [
+        "foot anchored scale",
+        "pose scale",
+        "height scale",
+        "mask scale",
+        "openpose scale",
+        "scale person",
+        "body scale",
+    ]
+
     @classmethod
     def INPUT_TYPES(cls):
         return {
             "required": {
-                "selection_mode": (["track_id", "auto_mask"], {"default": "track_id"}),
-                "person_indices": ("STRING", {"default": "0"}),
-                "other_people": (["only_target", "keep_unscaled"], {"default": "only_target"}),
-                "scale_factor": ("FLOAT", {"default": 1.15, "min": 0.70, "max": 1.60, "step": 0.01}),
-                "anchor_mode": (["planted_ankle", "mask_bottom", "virtual_torso_waist_up"], {"default": "planted_ankle"}),
-                "temporal_smooth_radius": ("INT", {"default": 2, "min": 0, "max": 12, "step": 1}),
-                "mask_dilate_px": ("INT", {"default": 8, "min": 0, "max": 128, "step": 1}),
-                "draw_body": ("BOOLEAN", {"default": True}),
-                "draw_hand": ("BOOLEAN", {"default": True}),
-                "draw_face": ("BOOLEAN", {"default": True}),
+                "selection_mode": (
+                    ["track_id", "auto_mask"],
+                    {
+                        "default": "track_id",
+                        "tooltip": (
+                            "How the target person is chosen. track_id scales "
+                            "only the ID(s) in person_indices. auto_mask runs "
+                            "a clip-wide majority vote against target_mask "
+                            "(3x torso-weighted overlap + bbox IoU) to pick "
+                            "the matching track automatically."
+                        ),
+                    },
+                ),
+                "person_indices": (
+                    "STRING",
+                    {
+                        "default": "0",
+                        "tooltip": (
+                            "Track ID(s) to select when selection_mode is "
+                            "track_id. Accepts a single ID ('1'), comma list "
+                            "('0, 1'), range ('0-2'), or 'all'."
+                        ),
+                    },
+                ),
+                "other_people": (
+                    ["only_target", "keep_unscaled"],
+                    {
+                        "default": "only_target",
+                        "tooltip": (
+                            "What to do with non-target people in the shot. "
+                            "only_target drops everyone else for a clean "
+                            "single-subject pose video. keep_unscaled keeps "
+                            "other actors at 1.00x while scaling only the "
+                            "selected target."
+                        ),
+                    },
+                ),
+                "scale_factor": (
+                    "FLOAT",
+                    {
+                        "default": 1.15,
+                        "min": 0.00,
+                        "max": 5.00,
+                        "step": 0.01,
+                        "tooltip": (
+                            "Uniform height & body scale anchored to the "
+                            "planted foot (0.00 = no scaling passthrough: "
+                            "keeps exact 1:1 pose & target_mask while still "
+                            "applying ID isolation, Dilate, and occluder_mask "
+                            "subtraction; 1.00 = original size; 1.15 = +15% "
+                            "taller). Drag 0.70x-1.60x, or double-click "
+                            "anywhere on the Scale bar to type 0 or any "
+                            "custom value up to 5.00x."
+                        ),
+                    },
+                ),
+                "anchor_mode": (
+                    ["planted_ankle", "mask_bottom", "virtual_torso_waist_up"],
+                    {
+                        "default": "planted_ankle",
+                        "tooltip": (
+                            "Where the scaling pivot sits so feet stay "
+                            "grounded. planted_ankle: midpoint X and lowest "
+                            "ankle Y (best for full-body & walking shots). "
+                            "mask_bottom: bottom-center of target_mask (when "
+                            "ankles are occluded). virtual_torso_waist_up: "
+                            "estimates floor below hips using torso height "
+                            "(for waist-up / close-up shots)."
+                        ),
+                    },
+                ),
+                "temporal_smooth_radius": (
+                    "INT",
+                    {
+                        "default": 2,
+                        "min": 0,
+                        "max": 24,
+                        "step": 1,
+                        "tooltip": (
+                            "Gaussian temporal smoothing radius (in frames) "
+                            "applied to the ground anchor point across the "
+                            "clip to eliminate ankle detection jitter. 0 "
+                            "disables smoothing; 2-4 is ideal for walking."
+                        ),
+                    },
+                ),
+                "mask_dilate_px": (
+                    "INT",
+                    {
+                        "default": 8,
+                        "min": 0,
+                        "max": 256,
+                        "step": 1,
+                        "tooltip": (
+                            "Elliptical dilation (in pixels) added around the "
+                            "unioned original + scaled mask so inpainting has "
+                            "clean margin around expanded shoulders, hair, "
+                            "and limbs. Double-click to type up to 256px."
+                        ),
+                    },
+                ),
+                "draw_body": (
+                    "BOOLEAN",
+                    {
+                        "default": True,
+                        "tooltip": (
+                            "Render the COCO-18 colored OpenPose body limbs "
+                            "and joints onto scaled_pose_image."
+                        ),
+                    },
+                ),
+                "draw_hand": (
+                    "BOOLEAN",
+                    {
+                        "default": True,
+                        "tooltip": (
+                            "Render the 21-point left and right hand "
+                            "skeletons onto scaled_pose_image."
+                        ),
+                    },
+                ),
+                "draw_face": (
+                    "BOOLEAN",
+                    {
+                        "default": True,
+                        "tooltip": (
+                            "Render the facial landmark dots onto "
+                            "scaled_pose_image."
+                        ),
+                    },
+                ),
+                "mask_anchor": (
+                    ["mask_center", "mask_bottom", "pose_anchor"],
+                    {
+                        "default": "mask_center",
+                        "tooltip": (
+                            "Pivot point used when scaling target_mask so it "
+                            "sticks cleanly to the exact body part it came "
+                            "from. mask_center: scales in-place around the "
+                            "mask's own centroid (ideal for faces, torsos, "
+                            "or any isolated body part). mask_bottom: pins "
+                            "the mask's exact bottom edge (feet or waist) "
+                            "and grows upward. pose_anchor: warps the mask "
+                            "around the skeleton's ground anchor so the mask "
+                            "moves up 1:1 with the scaled skeleton."
+                        ),
+                    },
+                ),
+                "mask_mode": (
+                    ["replace_scaled", "union_regen"],
+                    {
+                        "default": "replace_scaled",
+                        "tooltip": (
+                            "Whether the output mask replaces or unions with "
+                            "the input mask. replace_scaled: outputs ONLY "
+                            "the cleanly scaled mask (replaces input mask "
+                            "with no double/ghost overlap). union_regen: "
+                            "combines Original U Scaled (useful for inpaint "
+                            "erasure when shrinking or covering old pixels)."
+                        ),
+                    },
+                ),
             },
             "optional": {
-                "pose_track_data": ("POSE_TRACK_DATA",),
-                "pose_keypoint": ("POSE_KEYPOINT",),
-                "target_mask": ("MASK",),
-                "occluder_mask": ("MASK",),
+                "pose_track_data": (
+                    "POSE_TRACK_DATA",
+                    {
+                        "tooltip": (
+                            "Preferred input: cached tracked pose data from "
+                            "Pose Track Assign IDs. Keeps person IDs locked "
+                            "across the entire clip."
+                        )
+                    },
+                ),
+                "pose_keypoint": (
+                    "POSE_KEYPOINT",
+                    {
+                        "tooltip": (
+                            "Fallback raw POSE_KEYPOINT directly from "
+                            "DWPreprocessor (only used when pose_track_data "
+                            "is not connected)."
+                        )
+                    },
+                ),
+                "target_mask": (
+                    "MASK",
+                    {
+                        "tooltip": (
+                            "Optional subject body mask batch. Used for "
+                            "auto_mask voting, mask_bottom anchoring, "
+                            "generating the synced scaled_regen_mask, and "
+                            "matching scaled_pose_image's exact pixel (H, W) "
+                            "for MVEx_SubjectCrop."
+                        )
+                    },
+                ),
+                "occluder_mask": (
+                    "MASK",
+                    {
+                        "tooltip": (
+                            "Optional foreground occluder mask (e.g. props, "
+                            "foreground actors, or unmoved garments). "
+                            "Subtracted from scaled_regen_mask AFTER dilation "
+                            "so protected foreground stays untouched."
+                        )
+                    },
+                ),
             },
         }
 
     RETURN_TYPES = ("IMAGE", "POSE_KEYPOINT", "MASK")
     RETURN_NAMES = ("scaled_pose_image", "scaled_pose_keypoint", "scaled_regen_mask")
+    OUTPUT_TOOLTIPS = (
+        "Crisp native OpenPose RGB batch with only the selected person(s) scaled from the planted foot, vector-rendered at target_mask's exact resolution when a mask is wired.",
+        "Cleaned scaled POSE_KEYPOINT list (helper tracking keys stripped) for any downstream keypoint nodes.",
+        "Scaled output mask replacing target_mask (or Original U Scaled in union_regen mode), positioned by mask_anchor (mask_center, mask_bottom, or pose_anchor), optionally dilated and minus occluder_mask.",
+    )
     FUNCTION = "scale_pose_and_mask"
-    CATEGORY = "Pose Track & Scale"
 
     def scale_pose_and_mask(
         self,
@@ -849,6 +1287,8 @@ class FootAnchoredPoseAndMaskScale:
         draw_body=True,
         draw_hand=True,
         draw_face=True,
+        mask_anchor="mask_center",
+        mask_mode="replace_scaled",
         pose_track_data=None,
         pose_keypoint=None,
         target_mask=None,
@@ -961,6 +1401,9 @@ class FootAnchoredPoseAndMaskScale:
             else None
         )
 
+        # 0.0 acts as no-scale passthrough (exact 1:1 pose & target_mask, still runs ID isolation / Dilate / occluder subtract)
+        effective_scale = 1.0 if float(scale_factor) <= 1e-5 else float(scale_factor)
+
         for t in range(num_frames):
             fdict = copy.deepcopy(kps_list[min(t, len(kps_list) - 1)] or {"canvas_width": mw, "canvas_height": mh, "people": []})
             w, h = dims[t]
@@ -972,10 +1415,11 @@ class FootAnchoredPoseAndMaskScale:
             kept_people = []
             for idx, person in enumerate(people):
                 if idx in target_slots:
-                    xf, yf = (xf_p, yf_p) if idx == per_frame_target_slots[t][0] else _compute_anchor(person, m2d, w, h, anchor_mode)
-                    for key in ("pose_keypoints_2d", "face_keypoints_2d", "hand_left_keypoints_2d", "hand_right_keypoints_2d"):
-                        if key in person and person[key]:
-                            person[key] = _scale_keypoint_list(person[key], xf, yf, scale_factor, w, h)
+                    if abs(effective_scale - 1.0) >= 1e-5:
+                        xf, yf = (xf_p, yf_p) if idx == per_frame_target_slots[t][0] else _compute_anchor(person, m2d, w, h, anchor_mode)
+                        for key in ("pose_keypoints_2d", "face_keypoints_2d", "hand_left_keypoints_2d", "hand_right_keypoints_2d"):
+                            if key in person and person[key]:
+                                person[key] = _scale_keypoint_list(person[key], xf, yf, effective_scale, w, h)
                     kept_people.append(person)
                 elif other_people == "keep_unscaled":
                     kept_people.append(person)
@@ -995,27 +1439,57 @@ class FootAnchoredPoseAndMaskScale:
             rgb = _render_openpose_frame(render_people, out_w, out_h, draw_body=draw_body, draw_hand=draw_hand, draw_face=draw_face)
             out_pose_frames.append(rgb.astype(np.float32) / 255.0)
 
-            # Synced foot-anchored affine mask warp
+            # Positioned affine mask warp (replaces input mask cleanly by default)
             if m2d is not None:
-                xf_m = xf_p * (mw / max(1.0, float(w)))
-                yf_m = yf_p * (mh / max(1.0, float(h)))
-                mat = np.array(
-                    [
-                        [scale_factor, 0.0, (1.0 - scale_factor) * xf_m],
-                        [0.0, scale_factor, (1.0 - scale_factor) * yf_m],
-                    ],
-                    dtype=np.float32,
-                )
-                m_scaled = cv2.warpAffine(m2d, mat, (mw, mh), flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_CONSTANT, borderValue=0.0)
-                m_union = np.maximum(m2d, m_scaled)
-                if kernel is not None:
-                    m_union = cv2.dilate(m_union, kernel, iterations=1)
-                if occ_np is not None:
-                    occ = occ_np[min(t, occ_np.shape[0] - 1)]
-                    if occ.shape != (mh, mw):
-                        occ = cv2.resize(occ, (mw, mh), interpolation=cv2.INTER_LINEAR)
-                    m_union = np.clip(m_union - occ, 0.0, 1.0)
-                out_masks.append(m_union)
+                m_center = _mask_centroid(m2d)
+                _, m_bot = _mask_bbox_and_bottom(m2d)
+
+                if m_center is None:
+                    # Empty mask frame stays cleanly empty
+                    out_masks.append(np.zeros((mh, mw), dtype=np.float32))
+                else:
+                    if mask_anchor == "mask_center":
+                        xf_m, yf_m = m_center
+                    elif mask_anchor == "mask_bottom":
+                        xf_m, yf_m = m_bot if m_bot is not None else m_center
+                    else:
+                        # pose_anchor: follow the selected skeleton's scaled pivot
+                        # (fallback to mask_bottom if no target person on this frame)
+                        if per_frame_target_slots[t]:
+                            xf_m = xf_p * (mw / max(1.0, float(w)))
+                            yf_m = yf_p * (mh / max(1.0, float(h)))
+                        else:
+                            xf_m, yf_m = m_bot if m_bot is not None else m_center
+
+                    if abs(effective_scale - 1.0) < 1e-5:
+                        m_scaled = m2d.copy()
+                    else:
+                        mat = np.array(
+                            [
+                                [effective_scale, 0.0, (1.0 - effective_scale) * xf_m],
+                                [0.0, effective_scale, (1.0 - effective_scale) * yf_m],
+                            ],
+                            dtype=np.float32,
+                        )
+                        m_scaled = cv2.warpAffine(
+                            m2d,
+                            mat,
+                            (mw, mh),
+                            flags=cv2.INTER_LINEAR,
+                            borderMode=cv2.BORDER_CONSTANT,
+                            borderValue=0.0,
+                        )
+                        m_scaled = np.clip(m_scaled, 0.0, 1.0)
+
+                    m_out = np.maximum(m2d, m_scaled) if mask_mode == "union_regen" else m_scaled
+                    if kernel is not None:
+                        m_out = cv2.dilate(m_out, kernel, iterations=1)
+                    if occ_np is not None:
+                        occ = occ_np[min(t, occ_np.shape[0] - 1)]
+                        if occ.shape != (mh, mw):
+                            occ = cv2.resize(occ, (mw, mh), interpolation=cv2.INTER_LINEAR)
+                        m_out = np.clip(m_out - occ, 0.0, 1.0)
+                    out_masks.append(m_out)
             else:
                 out_masks.append(np.zeros((mh, mw), dtype=np.float32))
 
@@ -1024,14 +1498,1718 @@ class FootAnchoredPoseAndMaskScale:
         return (pose_tensor, out_kps, mask_tensor)
 
 
+# ---------------------------------------------------------------------------
+# Node 4 Helpers: Anatomical Joint Interpolation, Bone Capsules & Bisector Split
+# ---------------------------------------------------------------------------
+
+def _smooth_joint_track(raw_pts, radius):
+    """Interpolate brief missing joint dropouts and apply Gaussian temporal smoothing.
+    raw_pts: list of (x, y) or None per frame.
+    Returns list of (x, y) or None (None only if never observed across the entire clip).
+    """
+    n = len(raw_pts)
+    valid_idx = [i for i, p in enumerate(raw_pts) if p is not None]
+    if not valid_idx:
+        return [None] * n
+
+    xs = np.empty(n, dtype=np.float64)
+    ys = np.empty(n, dtype=np.float64)
+    if len(valid_idx) == 1:
+        px, py = raw_pts[valid_idx[0]]
+        xs[:] = px
+        ys[:] = py
+    else:
+        v_arr = np.array(valid_idx, dtype=np.float64)
+        vx = np.array([raw_pts[i][0] for i in valid_idx], dtype=np.float64)
+        vy = np.array([raw_pts[i][1] for i in valid_idx], dtype=np.float64)
+        t_all = np.arange(n, dtype=np.float64)
+        xs = np.interp(t_all, v_arr, vx)
+        ys = np.interp(t_all, v_arr, vy)
+
+    if radius > 0 and n > 1:
+        sigma = max(0.75, radius * 0.6)
+        offsets = np.arange(-radius, radius + 1, dtype=np.float64)
+        weights = np.exp(-0.5 * (offsets / sigma) ** 2)
+        weights /= weights.sum()
+        xs = np.convolve(np.pad(xs, (radius, radius), mode="edge"), weights, mode="valid")
+        ys = np.convolve(np.pad(ys, (radius, radius), mode="edge"), weights, mode="valid")
+
+    return [(float(xs[i]), float(ys[i])) for i in range(n)]
+
+
+def _point_to_segment_dist(X, Y, ax, ay, bx, by):
+    """Vectorized Euclidean distance from pixel grid (X, Y) to line segment AB."""
+    abx = bx - ax
+    aby = by - ay
+    ab2 = abx * abx + aby * aby
+    if ab2 < 1e-6:
+        return np.hypot(X - ax, Y - ay)
+    t = ((X - ax) * abx + (Y - ay) * aby) / ab2
+    t = np.clip(t, 0.0, 1.0)
+    px = ax + t * abx
+    py = ay + t * aby
+    return np.hypot(X - px, Y - py)
+
+
+def _smoothstep_falloff(dist, r_inner, r_outer):
+    """1.0 inside r_inner, smooth cubic falloff to 0.0 at r_outer."""
+    span = max(1e-3, r_outer - r_inner)
+    u = np.clip((dist - r_inner) / span, 0.0, 1.0)
+    return 1.0 - (u * u * (3.0 - 2.0 * u))
+
+
+def _extract_arm_joints(person, w, h, mw, mh, side_key, include_hand):
+    """Extract (S, E, W, W_ext) in mask pixel coords for 'right' (2,3,4) or 'left' (5,6,7)."""
+    if person is None:
+        return None, None, None, None
+    pts, _ = _to_pixels(person.get("pose_keypoints_2d") or [], w, h)
+    sx = mw / max(1.0, float(w))
+    sy = mh / max(1.0, float(h))
+    si, ei, wi = (2, 3, 4) if side_key == "right" else (5, 6, 7)
+
+    def get_pt(idx):
+        if idx < len(pts) and pts[idx][2] > 0.1:
+            return (pts[idx][0] * sx, pts[idx][1] * sy)
+        return None
+
+    S = get_pt(si)
+    E = get_pt(ei)
+    W = get_pt(wi)
+    W_ext = None
+    if include_hand and W is not None:
+        hand_key = "hand_right_keypoints_2d" if side_key == "right" else "hand_left_keypoints_2d"
+        hpts, _ = _to_pixels(person.get(hand_key) or [], w, h)
+        valid_h = [(x * sx, y * sy) for (x, y, c) in hpts if c > 0.1]
+        if valid_h:
+            # Extend forearm capsule to the farthest valid fingertip/knuckle past the wrist
+            best_pt = max(valid_h, key=lambda p: (p[0] - W[0]) ** 2 + (p[1] - W[1]) ** 2)
+            if math.hypot(best_pt[0] - W[0], best_pt[1] - W[1]) > 4.0:
+                W_ext = best_pt
+    return S, E, W, W_ext
+
+
+# ---------------------------------------------------------------------------
+# Node 4: AnatomicalLimbSplitMask (Elbow Angle-Bisector Upper/Forearm Splitter)
+# ---------------------------------------------------------------------------
+
+class AnatomicalLimbSplitMask:
+    CATEGORY = "Pose Track & Scale"
+    DESCRIPTION = (
+        "Splits an arm or full-body mask dynamically at the temporally smoothed "
+        "elbow angle-bisector crease plane into upper_arm_mask (shoulder-to-elbow) "
+        "and forearm_mask (elbow-to-wrist + hand), with an adjustable axial cosine "
+        "overlap feather band so diffusion or compositing never shows a hard elbow "
+        "seam. Uses bone-capsule disambiguation so tightly bent or curled arms split "
+        "cleanly without slicing the torso or opposite limb. In keep_in_upper mode "
+        "(default), feeding a full body mask keeps torso + shoulders + biceps in "
+        "upper_arm_mask and isolates forearms + hands in forearm_mask with an exact "
+        "partition of unity (upper + forearm == input). In arms_only mode, isolates "
+        "strictly the upper arm(s) vs. forearm(s) so you can add extra bicep-peak "
+        "headroom without expanding chest beads, torso, or hands."
+    )
+    SEARCH_ALIASES = [
+        "limb split",
+        "elbow split",
+        "arm split mask",
+        "upper arm mask",
+        "forearm mask",
+        "anatomical mask",
+        "sectional arm",
+        "bicep mask",
+    ]
+
+    @classmethod
+    def INPUT_TYPES(cls):
+        return {
+            "required": {
+                "arm_or_body_mask": (
+                    "MASK",
+                    {
+                        "tooltip": (
+                            "Input arm or full-body mask batch (T, H, W) to split "
+                            "at the elbow crease. Output masks match this exact "
+                            "pixel resolution and frame count."
+                        )
+                    },
+                ),
+                "selection_mode": (
+                    ["track_id", "auto_mask"],
+                    {
+                        "default": "track_id",
+                        "tooltip": (
+                            "How the target person is chosen when multiple people "
+                            "are in frame. track_id locks onto person_indices "
+                            "from PoseTrackAssignIDs; auto_mask votes clip-wide "
+                            "against arm_or_body_mask."
+                        ),
+                    },
+                ),
+                "person_indices": (
+                    "STRING",
+                    {
+                        "default": "0",
+                        "tooltip": (
+                            "Target Track ID when selection_mode is track_id "
+                            "(e.g. '0' or '1'). Uses the primary matched person."
+                        ),
+                    },
+                ),
+                "side": (
+                    ["both", "left", "right"],
+                    {
+                        "default": "both",
+                        "tooltip": (
+                            "Which anatomical arm(s) of the subject to split. "
+                            "both splits left and right arms together; left or "
+                            "right splits only that arm (subject's anatomical "
+                            "left/right in COCO-18)."
+                        ),
+                    },
+                ),
+                "elbow_feather_px": (
+                    "INT",
+                    {
+                        "default": 24,
+                        "min": 0,
+                        "max": 128,
+                        "step": 1,
+                        "tooltip": (
+                            "Total width (in pixels) of the smooth axial cosine "
+                            "overlap feather centered on the elbow crease plane. "
+                            "16-32px prevents any visible lighting or skin seam "
+                            "across the cubital fossa; 0 gives a hard cut."
+                        ),
+                    },
+                ),
+                "crease_shift_px": (
+                    "INT",
+                    {
+                        "default": 0,
+                        "min": -96,
+                        "max": 96,
+                        "step": 1,
+                        "tooltip": (
+                            "Shifts the elbow cut plane along the arm axis in "
+                            "pixels. Negative shifts toward the shoulder (protects "
+                            "more elbow/forearm); positive shifts toward the wrist "
+                            "(gives more bicep/elbow headroom)."
+                        ),
+                    },
+                ),
+                "temporal_smooth_radius": (
+                    "INT",
+                    {
+                        "default": 2,
+                        "min": 0,
+                        "max": 24,
+                        "step": 1,
+                        "tooltip": (
+                            "Gaussian temporal smoothing radius (in frames) on "
+                            "Shoulder, Elbow, and Wrist trajectories (2 = 5-frame "
+                            "window). Eliminates raw DWPose elbow jitter so the "
+                            "split crease never shimmers across frames."
+                        ),
+                    },
+                ),
+                "limb_radius_scale": (
+                    "FLOAT",
+                    {
+                        "default": 0.45,
+                        "min": 0.15,
+                        "max": 1.50,
+                        "step": 0.05,
+                        "tooltip": (
+                            "Capsule width multiplier relative to upper/forearm "
+                            "bone length. Gates the elbow cut plane strictly to "
+                            "the arm so it never slices across the chest, hips, "
+                            "or opposite limb. Raise to 0.55-0.75 for wide "
+                            "muscular arms or baggy sleeves."
+                        ),
+                    },
+                ),
+                "torso_handling": (
+                    ["keep_in_upper", "arms_only"],
+                    {
+                        "default": "keep_in_upper",
+                        "tooltip": (
+                            "How non-arm pixels (torso/shoulders/neck) are routed. "
+                            "keep_in_upper: keeps torso + shoulders + upper arms "
+                            "in upper_arm_mask while isolating forearms/hands in "
+                            "forearm_mask (upper + forearm == input mask). "
+                            "arms_only: restricts both outputs strictly to arm "
+                            "capsules (ideal for localized bicep-peak expansion)."
+                        ),
+                    },
+                ),
+                "include_hand_in_forearm": (
+                    "BOOLEAN",
+                    {
+                        "default": True,
+                        "tooltip": (
+                            "Extends the forearm capsule past the wrist using "
+                            "detected hand landmarks (or +45% bone length) so "
+                            "hands, fingers, and wrist ornaments stay cleanly "
+                            "attached to forearm_mask."
+                        ),
+                    },
+                ),
+            },
+            "optional": {
+                "pose_track_data": (
+                    "POSE_TRACK_DATA",
+                    {
+                        "tooltip": (
+                            "Preferred input: cached tracked pose data from "
+                            "Pose Track Assign IDs so multi-person shots never "
+                            "swap IDs mid-clip."
+                        )
+                    },
+                ),
+                "pose_keypoint": (
+                    "POSE_KEYPOINT",
+                    {
+                        "tooltip": (
+                            "Fallback raw POSE_KEYPOINT directly from "
+                            "DWPreprocessor (used when pose_track_data is unwired)."
+                        )
+                    },
+                ),
+                "images": (
+                    "IMAGE",
+                    {
+                        "tooltip": (
+                            "Optional source video batch to render beneath the "
+                            "color-coded debug_overlay (teal=upper, amber=forearm, "
+                            "magenta=elbow bisector crease)."
+                        )
+                    },
+                ),
+            },
+        }
+
+    RETURN_TYPES = ("MASK", "MASK", "MASK", "IMAGE")
+    RETURN_NAMES = ("upper_arm_mask", "forearm_mask", "elbow_seam_band_mask", "debug_overlay")
+    OUTPUT_TOOLTIPS = (
+        "Upper arm (shoulder-to-elbow) mask — includes torso/shoulders in keep_in_upper mode, or strictly upper arm(s) in arms_only mode.",
+        "Forearm (elbow-to-wrist + optional hand) mask with smooth axial cosine feathering across the elbow crease.",
+        "Smooth overlap feather band peaking at 1.0 along the elbow crease line (useful for localized seam blending or QC).",
+        "Diagnostic preview showing upper_arm_mask (teal), forearm_mask (amber), elbow seam band & bisector line (magenta), and smoothed S/E/W skeleton joints.",
+    )
+    FUNCTION = "split_limb_mask"
+
+    def split_limb_mask(
+        self,
+        arm_or_body_mask,
+        selection_mode="track_id",
+        person_indices="0",
+        side="both",
+        elbow_feather_px=24,
+        crease_shift_px=0,
+        temporal_smooth_radius=2,
+        limb_radius_scale=0.45,
+        torso_handling="keep_in_upper",
+        include_hand_in_forearm=True,
+        pose_track_data=None,
+        pose_keypoint=None,
+        images=None,
+    ):
+        if pose_track_data is None and pose_keypoint is None:
+            raise ValueError("Connect either 'pose_track_data' (from PoseTrackAssignIDs) or 'pose_keypoint' (from DWPreprocessor).")
+
+        if arm_or_body_mask.ndim == 2:
+            arm_or_body_mask = arm_or_body_mask.unsqueeze(0)
+        mask_np = np.clip(arm_or_body_mask.detach().cpu().numpy().astype(np.float32), 0.0, 1.0)
+        num_frames, mh, mw = mask_np.shape
+
+        has_track_data = pose_track_data is not None
+        if has_track_data:
+            kps_list = copy.deepcopy(pose_track_data.get("frames") or [])
+            avail_ids = list((pose_track_data.get("tracks") or {}).keys())
+        else:
+            kps_list = copy.deepcopy(pose_keypoint) if isinstance(pose_keypoint, list) else [copy.deepcopy(pose_keypoint)]
+            avail_ids = []
+
+        img_np = None
+        if images is not None:
+            arr = images.detach().cpu().numpy()
+            if arr.ndim == 3:
+                arr = arr[None, ...]
+            img_np = np.clip(arr * 255.0, 0, 255).astype(np.uint8)
+
+        # 1. Resolve target person per frame (identical robust matching to FootAnchoredPoseAndMaskScale)
+        per_frame_person = [None] * num_frames
+        if has_track_data and selection_mode == "track_id":
+            wanted = _parse_indices(person_indices, avail_ids)
+            for t in range(num_frames):
+                people = (kps_list[min(t, len(kps_list) - 1)] or {}).get("people") or []
+                for p in people:
+                    if int(p.get("track_id", -1)) in wanted:
+                        per_frame_person[t] = p
+                        break
+        elif has_track_data and selection_mode == "auto_mask":
+            votes = {}
+            prev_c = None
+            for t in range(num_frames):
+                fdict = kps_list[min(t, len(kps_list) - 1)] or {}
+                w = int(fdict.get("canvas_width") or mw)
+                h = int(fdict.get("canvas_height") or mh)
+                best_tid, best_sc, best_c = None, -1.0, None
+                for p in fdict.get("people") or []:
+                    sc, c = _score_person_against_mask(p, mask_np[t], w, h, prev_center=prev_c)
+                    if sc > best_sc:
+                        best_sc, best_tid, best_c = sc, int(p.get("track_id", -1)), c
+                if best_tid is not None and best_sc > 0.0:
+                    votes[best_tid] = votes.get(best_tid, 0.0) + best_sc
+                    prev_c = best_c
+            if votes:
+                winner = max(votes.items(), key=lambda kv: kv[1])[0]
+                for t in range(num_frames):
+                    people = (kps_list[min(t, len(kps_list) - 1)] or {}).get("people") or []
+                    for p in people:
+                        if int(p.get("track_id", -1)) == winner:
+                            per_frame_person[t] = p
+                            break
+        else:
+            prev_c = None
+            for t in range(num_frames):
+                fdict = kps_list[min(t, len(kps_list) - 1)] or {}
+                w = int(fdict.get("canvas_width") or mw)
+                h = int(fdict.get("canvas_height") or mh)
+                people = fdict.get("people") or []
+                best_p, best_sc, best_c = None, -1.0, None
+                for p in people:
+                    sc, c = _score_person_against_mask(p, mask_np[t], w, h, prev_center=prev_c)
+                    if sc > best_sc:
+                        best_sc, best_p, best_c = sc, p, c
+                if best_p is not None:
+                    per_frame_person[t] = best_p
+                    prev_c = best_c
+
+        # 2. Extract & temporally smooth Shoulder (S), Elbow (E), Wrist (W), Hand tip (W_ext)
+        sides = ["right", "left"] if side == "both" else [side]
+        smooth_arms = {}
+        for sk in sides:
+            raw_S, raw_E, raw_W, raw_H = [], [], [], []
+            for t in range(num_frames):
+                fdict = kps_list[min(t, len(kps_list) - 1)] or {}
+                w = int(fdict.get("canvas_width") or mw)
+                h = int(fdict.get("canvas_height") or mh)
+                S, E, W, H = _extract_arm_joints(per_frame_person[t], w, h, mw, mh, sk, bool(include_hand_in_forearm))
+                raw_S.append(S)
+                raw_E.append(E)
+                raw_W.append(W)
+                raw_H.append(H)
+            smooth_arms[sk] = (
+                _smooth_joint_track(raw_S, int(temporal_smooth_radius)),
+                _smooth_joint_track(raw_E, int(temporal_smooth_radius)),
+                _smooth_joint_track(raw_W, int(temporal_smooth_radius)),
+                _smooth_joint_track(raw_H, int(temporal_smooth_radius)),
+            )
+
+        # 3. Per-frame angle-bisector crease split with capsule gating & axial cosine feather
+        out_upper = []
+        out_fore = []
+        out_seam = []
+        out_debug = []
+
+        feather = float(max(0, int(elbow_feather_px)))
+        half_f = feather * 0.5
+        shift = float(crease_shift_px)
+        rad_scale = float(limb_radius_scale)
+
+        for t in range(num_frames):
+            m2d = mask_np[t]
+            w_fore_all = np.zeros((mh, mw), dtype=np.float32)
+            w_upper_all = np.zeros((mh, mw), dtype=np.float32)
+            w_seam_all = np.zeros((mh, mw), dtype=np.float32)
+            debug_arms = []
+
+            # Tight active bounding box of the mask for 5-10x faster vectorized CPU math
+            ys_nz, xs_nz = np.where(m2d > 1e-3)
+            has_mask = len(ys_nz) > 0
+            if has_mask:
+                my0, my1 = int(ys_nz.min()), int(ys_nz.max()) + 1
+                mx0, mx1 = int(xs_nz.min()), int(xs_nz.max()) + 1
+
+            for sk in sides:
+                S = smooth_arms[sk][0][t]
+                E = smooth_arms[sk][1][t]
+                W = smooth_arms[sk][2][t]
+                H = smooth_arms[sk][3][t]
+                if S is None or E is None or W is None:
+                    continue
+
+                u_dx, u_dy = S[0] - E[0], S[1] - E[1]
+                v_dx, v_dy = W[0] - E[0], W[1] - E[1]
+                len_u = math.hypot(u_dx, u_dy)
+                len_v = math.hypot(v_dx, v_dy)
+                if len_u < 3.0 or len_v < 3.0:
+                    continue
+
+                ux, uy = u_dx / len_u, u_dy / len_u
+                vx, vy = v_dx / len_v, v_dy / len_v
+
+                # Forearm + hand endpoint
+                if include_hand_in_forearm:
+                    if H is not None:
+                        wex, wey = H[0], H[1]
+                    else:
+                        ext_len = 0.45 * len_v
+                        wex, wey = W[0] + vx * ext_len, W[1] + vy * ext_len
+                else:
+                    wex, wey = W[0], W[1]
+
+                # Angle-bisector crease normal pointing from upper arm -> forearm
+                ndx, ndy = vx - ux, vy - uy
+                n_len = math.hypot(ndx, ndy)
+                has_plane = n_len > 1e-3
+                nx, ny = (ndx / n_len, ndy / n_len) if has_plane else (vx, vy)
+                cos_bend = ux * vx + uy * vy  # -1=straight, 0=90deg, +1=folded flat
+                beta = float(np.clip((cos_bend - 0.15) / 0.55, 0.0, 1.0)) if has_plane else 1.0
+
+                r_arm = max(18.0, rad_scale * max(len_u, len_v))
+                r_outer = r_arm * 1.28
+
+                debug_arms.append((sk, S, E, W, (wex, wey), (nx, ny), r_arm))
+                if not has_mask:
+                    continue
+
+                # Intersect arm capsule ROI with active mask bbox
+                pad = int(math.ceil(r_outer + half_f + abs(shift) + 6.0))
+                ax0 = max(mx0, int(math.floor(min(S[0], E[0], W[0], wex))) - pad)
+                ax1 = min(mx1, int(math.ceil(max(S[0], E[0], W[0], wex))) + pad)
+                ay0 = max(my0, int(math.floor(min(S[1], E[1], W[1], wey))) - pad)
+                ay1 = min(my1, int(math.ceil(max(S[1], E[1], W[1], wey))) + pad)
+                if ax1 <= ax0 or ay1 <= ay0:
+                    continue
+
+                X = np.arange(ax0, ax1, dtype=np.float32)[None, :]
+                Y = np.arange(ay0, ay1, dtype=np.float32)[:, None]
+
+                d_upper = _point_to_segment_dist(X, Y, S[0], S[1], E[0], E[1])
+                d_fore = _point_to_segment_dist(X, Y, E[0], E[1], wex, wey)
+
+                s_cap = (d_upper - d_fore) - shift
+                if has_plane:
+                    s_plane = ((X - E[0]) * nx + (Y - E[1]) * ny) - shift
+                    s_val = (1.0 - beta) * s_plane + beta * s_cap
+                else:
+                    s_val = s_cap
+
+                if feather > 0.5:
+                    u_t = np.clip((s_val + half_f) / feather, 0.0, 1.0)
+                    w_ax = 0.5 * (1.0 - np.cos(np.pi * u_t)).astype(np.float32)
+                    seam_raw = (4.0 * w_ax * (1.0 - w_ax)).astype(np.float32)
+                else:
+                    w_ax = (s_val >= 0.0).astype(np.float32)
+                    seam_raw = np.exp(-((s_val / 3.0) ** 2)).astype(np.float32)
+
+                g_fore = _smoothstep_falloff(d_fore, r_arm, r_outer).astype(np.float32)
+                g_upper = _smoothstep_falloff(d_upper, r_arm, r_outer).astype(np.float32)
+                g_elbow = _smoothstep_falloff(np.minimum(d_upper, d_fore), r_arm, r_outer).astype(np.float32)
+
+                wf_roi = w_ax * g_fore
+                wu_roi = (1.0 - w_ax) * g_upper
+                ws_roi = seam_raw * g_elbow
+
+                w_fore_all[ay0:ay1, ax0:ax1] = np.maximum(w_fore_all[ay0:ay1, ax0:ax1], wf_roi)
+                w_upper_all[ay0:ay1, ax0:ax1] = np.maximum(w_upper_all[ay0:ay1, ax0:ax1], wu_roi)
+                w_seam_all[ay0:ay1, ax0:ax1] = np.maximum(w_seam_all[ay0:ay1, ax0:ax1], ws_roi)
+
+            if torso_handling == "arms_only":
+                fore_m = np.clip(m2d * w_fore_all, 0.0, 1.0)
+                upper_m = np.clip(m2d * w_upper_all, 0.0, 1.0)
+            else:  # keep_in_upper (exact partition of unity: upper + fore == m2d)
+                fore_m = np.clip(m2d * w_fore_all, 0.0, 1.0)
+                upper_m = np.clip(m2d * (1.0 - w_fore_all), 0.0, 1.0)
+
+            seam_m = np.clip(m2d * w_seam_all, 0.0, 1.0)
+            out_upper.append(upper_m)
+            out_fore.append(fore_m)
+            out_seam.append(seam_m)
+
+            # Build high-contrast diagnostic debug_overlay
+            if img_np is not None:
+                base = img_np[min(t, img_np.shape[0] - 1)].copy()
+                if base.shape[1] != mw or base.shape[0] != mh:
+                    base = cv2.resize(base, (mw, mh), interpolation=cv2.INTER_AREA)
+                dbg = base.astype(np.float32) / 255.0
+            else:
+                dbg = np.full((mh, mw, 3), (18 / 255.0, 24 / 255.0, 27 / 255.0), dtype=np.float32)
+
+            teal = np.array([0.18, 0.83, 0.75], dtype=np.float32)
+            amber = np.array([0.98, 0.57, 0.24], dtype=np.float32)
+            magenta = np.array([0.91, 0.47, 0.98], dtype=np.float32)
+
+            a_u = (upper_m * 0.42)[:, :, None]
+            dbg = dbg * (1.0 - a_u) + teal[None, None, :] * a_u
+            a_f = (fore_m * 0.50)[:, :, None]
+            dbg = dbg * (1.0 - a_f) + amber[None, None, :] * a_f
+            a_s = (seam_m * 0.65)[:, :, None]
+            dbg = dbg * (1.0 - a_s) + magenta[None, None, :] * a_s
+
+            dbg_u8 = np.clip(dbg * 255.0, 0, 255).astype(np.uint8)
+            line_t = max(2, int(round(min(mw, mh) / 360.0)))
+            for sk, S, E, W, Wext, (nx, ny), r_arm in debug_arms:
+                pS = (int(round(S[0])), int(round(S[1])))
+                pE = (int(round(E[0])), int(round(E[1])))
+                pW = (int(round(W[0])), int(round(W[1])))
+                # Crease tangent perpendicular to normal (nx, ny), shifted by crease_shift_px
+                tx, ty = -ny, nx
+                cx = E[0] + nx * shift
+                cy = E[1] + ny * shift
+                c1 = (int(round(cx - tx * r_arm * 0.85)), int(round(cy - ty * r_arm * 0.85)))
+                c2 = (int(round(cx + tx * r_arm * 0.85)), int(round(cy + ty * r_arm * 0.85)))
+                cv2.line(dbg_u8, pS, pE, (94, 234, 212), line_t, cv2.LINE_AA)
+                cv2.line(dbg_u8, pE, pW, (251, 146, 60), line_t, cv2.LINE_AA)
+                cv2.line(dbg_u8, c1, c2, (245, 130, 255), max(2, line_t), cv2.LINE_AA)
+                cv2.circle(dbg_u8, pS, line_t + 3, (94, 234, 212), -1, cv2.LINE_AA)
+                cv2.circle(dbg_u8, pE, line_t + 4, (255, 255, 255), -1, cv2.LINE_AA)
+                cv2.circle(dbg_u8, pE, line_t + 2, (232, 121, 249), -1, cv2.LINE_AA)
+                cv2.circle(dbg_u8, pW, line_t + 3, (251, 146, 60), -1, cv2.LINE_AA)
+                tag = "R-E" if sk == "right" else "L-E"
+                cv2.putText(dbg_u8, tag, (pE[0] + 7, pE[1] - 7), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (255, 255, 255), 1, cv2.LINE_AA)
+
+            out_debug.append(dbg_u8.astype(np.float32) / 255.0)
+
+        return (
+            torch.from_numpy(np.stack(out_upper, axis=0)),
+            torch.from_numpy(np.stack(out_fore, axis=0)),
+            torch.from_numpy(np.stack(out_seam, axis=0)),
+            torch.from_numpy(np.stack(out_debug, axis=0)),
+        )
+
+
+# ---------------------------------------------------------------------------
+# Shared 14-Zone Full-Body Anatomical Model (Nodes 5 & 6)
+# ---------------------------------------------------------------------------
+
+ALL_BODY_ZONES = (
+    "head",
+    "neck",
+    "chest",
+    "abs",
+    "l_upper_arm",
+    "r_upper_arm",
+    "l_forearm",
+    "r_forearm",
+    "l_hand",
+    "r_hand",
+    "l_thigh",
+    "r_thigh",
+    "l_calf",
+    "r_calf",
+)
+
+ZONE_ALIASES = {
+    "face": "head",
+    "torso": "chest,abs",
+    "upper_arms": "l_upper_arm,r_upper_arm",
+    "biceps": "l_upper_arm,r_upper_arm",
+    "forearms": "l_forearm,r_forearm",
+    "hands": "l_hand,r_hand",
+    "thighs": "l_thigh,r_thigh",
+    "calves": "l_calf,r_calf",
+    "legs": "l_thigh,r_thigh,l_calf,r_calf",
+    "arms": "l_upper_arm,r_upper_arm,l_forearm,r_forearm",
+    "full_arms": "l_upper_arm,r_upper_arm,l_forearm,r_forearm,l_hand,r_hand",
+    "upper_body": "chest,abs,l_upper_arm,r_upper_arm,l_forearm,r_forearm",
+    "no_head_hands": "neck,chest,abs,l_upper_arm,r_upper_arm,l_forearm,r_forearm,l_thigh,r_thigh,l_calf,r_calf",
+    "all": ",".join(ALL_BODY_ZONES),
+}
+
+
+def _parse_zone_set(zone_str):
+    out = set()
+    raw = (zone_str or "").strip().lower()
+    if not raw or raw == "none":
+        return out
+    tokens = [t.strip() for t in raw.replace(";", ",").replace(" ", ",").split(",") if t.strip()]
+    for tok in tokens:
+        if tok in ZONE_ALIASES:
+            for sub in ZONE_ALIASES[tok].split(","):
+                if sub in ALL_BODY_ZONES:
+                    out.add(sub)
+        elif tok in ALL_BODY_ZONES:
+            out.add(tok)
+    return out
+
+
+def _point_to_quad_signed_dist(X, Y, pts_poly):
+    """Vectorized signed distance to a convex/simple 2D polygon: negative inside, positive outside."""
+    poly = np.array(pts_poly, dtype=np.float32)
+    n = len(poly)
+    min_d = np.full(X.shape, 1e9, dtype=np.float32)
+    for i in range(n):
+        ax, ay = float(poly[i, 0]), float(poly[i, 1])
+        bx, by = float(poly[(i + 1) % n, 0]), float(poly[(i + 1) % n, 1])
+        d = _point_to_segment_dist(X, Y, ax, ay, bx, by)
+        min_d = np.minimum(min_d, d)
+
+    # Vectorized ray-casting point-in-polygon check
+    inside = np.zeros(X.shape, dtype=bool)
+    j = n - 1
+    for i in range(n):
+        xi, yi = float(poly[i, 0]), float(poly[i, 1])
+        xj, yj = float(poly[j, 0]), float(poly[j, 1])
+        cond = ((yi > Y) != (yj > Y)) & (X < (xj - xi) * (Y - yi) / ((yj - yi) + 1e-9) + xi)
+        inside ^= cond
+        j = i
+    return np.where(inside, -min_d, min_d).astype(np.float32)
+
+
+def _extract_18_and_extremities(person, w, h, dst_w, dst_h):
+    """Return dict of joint_id (0..17) + 'l_hand_tip', 'r_hand_tip', 'face_center', 'face_radius' in (dst_w, dst_h)."""
+    out = {}
+    if person is None:
+        return out
+    pts, _ = _to_pixels(person.get("pose_keypoints_2d") or [], w, h)
+    sx = dst_w / max(1.0, float(w))
+    sy = dst_h / max(1.0, float(h))
+    for i in range(min(18, len(pts))):
+        x, y, c = pts[i]
+        if c > 0.1:
+            out[i] = (x * sx, y * sy, c)
+
+    for hk, tk in (("hand_left_keypoints_2d", "l_hand_pts"), ("hand_right_keypoints_2d", "r_hand_pts")):
+        hpts, _ = _to_pixels(person.get(hk) or [], w, h)
+        valid = [(x * sx, y * sy) for (x, y, c) in hpts if c > 0.1]
+        if valid:
+            out[tk] = valid
+
+    fpts, _ = _to_pixels(person.get("face_keypoints_2d") or [], w, h)
+    valid_f = [(x * sx, y * sy) for (x, y, c) in fpts if c > 0.1]
+    if len(valid_f) >= 5:
+        fxs = [p[0] for p in valid_f]
+        fys = [p[1] for p in valid_f]
+        out["face_center"] = (0.5 * (min(fxs) + max(fxs)), 0.5 * (min(fys) + max(fys)))
+        out["face_radius"] = max(12.0, 0.55 * max(max(fxs) - min(fxs), max(fys) - min(fys)))
+    return out
+
+
+def _build_zone_primitives(jmap):
+    """Build geometric descriptors (segments, quads, circles, sample points) for all visible 14 zones."""
+    def pt(idx):
+        v = jmap.get(idx)
+        return (v[0], v[1]) if v is not None else None
+
+    neck = pt(1)
+    rsh, rel, rwr = pt(2), pt(3), pt(4)
+    lsh, lel, lwr = pt(5), pt(6), pt(7)
+    rhip, rkn, rank = pt(8), pt(9), pt(10)
+    lhip, lkn, lank = pt(11), pt(12), pt(13)
+    nose = pt(0)
+    reye, leye, rear, lear = pt(14), pt(15), pt(16), pt(17)
+
+    # Estimate torso reference scale
+    sh_w = math.hypot(rsh[0] - lsh[0], rsh[1] - lsh[1]) if (rsh and lsh) else 0.0
+    hip_mid = None
+    if rhip and lhip:
+        hip_mid = (0.5 * (rhip[0] + lhip[0]), 0.5 * (rhip[1] + lhip[1]))
+    elif rhip:
+        hip_mid = rhip
+    elif lhip:
+        hip_mid = lhip
+    torso_h = math.hypot(neck[0] - hip_mid[0], neck[1] - hip_mid[1]) if (neck and hip_mid) else (sh_w * 1.45 if sh_w > 1 else 140.0)
+    ref_scale = max(36.0, sh_w if sh_w > 12.0 else torso_h * 0.65)
+
+    zones = {}
+
+    # 1. Head / Face
+    head_pts = [p for p in (nose, reye, leye, rear, lear) if p is not None]
+    if "face_center" in jmap:
+        fc = jmap["face_center"]
+        fr = jmap["face_radius"]
+        # Shift center slightly up toward crown so hair/forehead stay in head zone
+        up_x, up_y = (0.0, -1.0)
+        if neck is not None:
+            dx, dy = fc[0] - neck[0], fc[1] - neck[1]
+            dl = math.hypot(dx, dy)
+            if dl > 4.0:
+                up_x, up_y = dx / dl, dy / dl
+        c_head = (fc[0] + up_x * fr * 0.25, fc[1] + up_y * fr * 0.25)
+        zones["head"] = {"kind": "circle", "c": c_head, "r": fr * 1.25, "pts": [fc, c_head]}
+    elif head_pts:
+        cx = float(np.mean([p[0] for p in head_pts]))
+        cy = float(np.mean([p[1] for p in head_pts]))
+        r_head = max(18.0, ref_scale * 0.36)
+        up_x, up_y = (0.0, -1.0)
+        if neck is not None:
+            dx, dy = cx - neck[0], cy - neck[1]
+            dl = math.hypot(dx, dy)
+            if dl > 4.0:
+                up_x, up_y = dx / dl, dy / dl
+        c_head = (cx + up_x * r_head * 0.30, cy + up_y * r_head * 0.30)
+        zones["head"] = {"kind": "circle", "c": c_head, "r": r_head, "pts": [(cx, cy), c_head]}
+
+    # 2. Neck / Upper Traps
+    if neck is not None:
+        head_ref = zones["head"]["c"] if "head" in zones else (neck[0], neck[1] - ref_scale * 0.35)
+        nx_top = neck[0] + 0.48 * (head_ref[0] - neck[0])
+        ny_top = neck[1] + 0.48 * (head_ref[1] - neck[1])
+        zones["neck"] = {
+            "kind": "seg",
+            "a": (nx_top, ny_top),
+            "b": neck,
+            "r": max(14.0, ref_scale * 0.22),
+            "pts": [(0.5 * (nx_top + neck[0]), 0.5 * (ny_top + neck[1]))],
+        }
+
+    # 3 & 4. Chest (upper 55% torso) and Abs (lower 45% torso)
+    if (rsh or lsh or neck) and hip_mid is not None:
+        sh_mid = (0.5 * (rsh[0] + lsh[0]), 0.5 * (rsh[1] + lsh[1])) if (rsh and lsh) else (neck or rsh or lsh)
+        # Build left/right torso corners
+        if rsh and lsh:
+            tr_x, tr_y = rsh
+            tl_x, tl_y = lsh
+            sx_vec, sy_vec = lsh[0] - rsh[0], lsh[1] - rsh[1]
+        else:
+            sx_vec, sy_vec = ref_scale, 0.0
+            tr_x, tr_y = sh_mid[0] - 0.5 * sx_vec, sh_mid[1] - 0.5 * sy_vec
+            tl_x, tl_y = sh_mid[0] + 0.5 * sx_vec, sh_mid[1] + 0.5 * sy_vec
+
+        if rhip and lhip:
+            br_x, br_y = rhip
+            bl_x, bl_y = lhip
+        else:
+            br_x, br_y = hip_mid[0] - 0.42 * sx_vec, hip_mid[1] - 0.42 * sy_vec
+            bl_x, bl_y = hip_mid[0] + 0.42 * sx_vec, hip_mid[1] + 0.42 * sy_vec
+
+        # Waist split line at 55% down from shoulders to hips
+        mr_x, mr_y = tr_x + 0.55 * (br_x - tr_x), tr_y + 0.55 * (br_y - tr_y)
+        ml_x, ml_y = tl_x + 0.55 * (bl_x - tl_x), tl_y + 0.55 * (bl_y - tl_y)
+
+        # Slightly inset shoulders by 8% so deltoid edge belongs cleanly to upper_arm
+        ctr_x, ctr_y = tr_x + 0.08 * (tl_x - tr_x), tr_y + 0.08 * (tl_y - tr_y)
+        ctl_x, ctl_y = tl_x - 0.08 * (tl_x - tr_x), tl_y - 0.08 * (tl_y - tr_y)
+
+        chest_poly = [(ctr_x, ctr_y), (ctl_x, ctl_y), (ml_x, ml_y), (mr_x, mr_y)]
+        abs_poly = [(mr_x, mr_y), (ml_x, ml_y), (bl_x, bl_y), (br_x, br_y)]
+        pad_torso = max(10.0, ref_scale * 0.14)
+
+        chest_c = (0.25 * (ctr_x + ctl_x + ml_x + mr_x), 0.25 * (ctr_y + ctl_y + ml_y + mr_y))
+        pec_r = (0.5 * (ctr_x + mr_x) * 0.55 + chest_c[0] * 0.45, 0.5 * (ctr_y + mr_y) * 0.55 + chest_c[1] * 0.45)
+        pec_l = (0.5 * (ctl_x + ml_x) * 0.55 + chest_c[0] * 0.45, 0.5 * (ctl_y + ml_y) * 0.55 + chest_c[1] * 0.45)
+        zones["chest"] = {"kind": "poly", "poly": chest_poly, "r": pad_torso, "pts": [chest_c, pec_r, pec_l]}
+
+        abs_c = (0.25 * (mr_x + ml_x + bl_x + br_x), 0.25 * (mr_y + ml_y + bl_y + br_y))
+        abs_u = (0.5 * (mr_x + ml_x) * 0.4 + abs_c[0] * 0.6, 0.5 * (mr_y + ml_y) * 0.4 + abs_c[1] * 0.6)
+        abs_d = (0.5 * (br_x + bl_x) * 0.4 + abs_c[0] * 0.6, 0.5 * (br_y + bl_y) * 0.4 + abs_c[1] * 0.6)
+        zones["abs"] = {"kind": "poly", "poly": abs_poly, "r": pad_torso, "pts": [abs_c, abs_u, abs_d]}
+
+    # 5-10. Arms (Upper Arm, Forearm, Hand) for Left & Right
+    for pref, sh, el, wr, hkey in (
+        ("r", rsh, rel, rwr, "r_hand_pts"),
+        ("l", lsh, lel, lwr, "l_hand_pts"),
+    ):
+        if sh and el:
+            lu = max(12.0, math.hypot(el[0] - sh[0], el[1] - sh[1]))
+            zones[f"{pref}_upper_arm"] = {
+                "kind": "seg",
+                "a": sh,
+                "b": el,
+                "r": max(15.0, lu * 0.30),
+                "pts": [
+                    (sh[0] + 0.35 * (el[0] - sh[0]), sh[1] + 0.35 * (el[1] - sh[1])),
+                    (sh[0] + 0.65 * (el[0] - sh[0]), sh[1] + 0.65 * (el[1] - sh[1])),
+                    (0.5 * (sh[0] + el[0]), 0.5 * (sh[1] + el[1])),
+                ],
+            }
+        if el and wr:
+            lv = max(12.0, math.hypot(wr[0] - el[0], wr[1] - el[1]))
+            zones[f"{pref}_forearm"] = {
+                "kind": "seg",
+                "a": el,
+                "b": wr,
+                "r": max(13.0, lv * 0.25),
+                "pts": [
+                    (el[0] + 0.35 * (wr[0] - el[0]), el[1] + 0.35 * (wr[1] - el[1])),
+                    (el[0] + 0.68 * (wr[0] - el[0]), el[1] + 0.68 * (wr[1] - el[1])),
+                    (0.5 * (el[0] + wr[0]), 0.5 * (el[1] + wr[1])),
+                ],
+            }
+            # Hand zone past wrist
+            hpts = jmap.get(hkey)
+            if hpts:
+                hc = (float(np.mean([p[0] for p in hpts])), float(np.mean([p[1] for p in hpts])))
+                far = max(hpts, key=lambda p: (p[0] - wr[0]) ** 2 + (p[1] - wr[1]) ** 2)
+                zones[f"{pref}_hand"] = {
+                    "kind": "seg",
+                    "a": wr,
+                    "b": far,
+                    "r": max(14.0, lv * 0.24),
+                    "pts": [hc, far],
+                }
+            else:
+                vx, vy = (wr[0] - el[0]) / lv, (wr[1] - el[1]) / lv
+                tip = (wr[0] + vx * lv * 0.42, wr[1] + vy * lv * 0.42)
+                mid_h = (wr[0] + vx * lv * 0.22, wr[1] + vy * lv * 0.22)
+                zones[f"{pref}_hand"] = {
+                    "kind": "seg",
+                    "a": wr,
+                    "b": tip,
+                    "r": max(14.0, lv * 0.24),
+                    "pts": [mid_h],
+                }
+
+    # 11-14. Legs (Thigh, Calf+Foot) for Left & Right
+    for pref, hp, kn, ak in (
+        ("r", rhip, rkn, rank),
+        ("l", lhip, lkn, lank),
+    ):
+        if hp and kn:
+            lt = max(16.0, math.hypot(kn[0] - hp[0], kn[1] - hp[1]))
+            zones[f"{pref}_thigh"] = {
+                "kind": "seg",
+                "a": hp,
+                "b": kn,
+                "r": max(20.0, lt * 0.30),
+                "pts": [
+                    (hp[0] + 0.38 * (kn[0] - hp[0]), hp[1] + 0.38 * (kn[1] - hp[1])),
+                    (hp[0] + 0.68 * (kn[0] - hp[0]), hp[1] + 0.68 * (kn[1] - hp[1])),
+                ],
+            }
+        if kn and ak:
+            lc = max(16.0, math.hypot(ak[0] - kn[0], ak[1] - kn[1]))
+            vx, vy = (ak[0] - kn[0]) / lc, (ak[1] - kn[1]) / lc
+            foot_end = (ak[0] + vx * lc * 0.24, ak[1] + vy * lc * 0.24)
+            zones[f"{pref}_calf"] = {
+                "kind": "seg",
+                "a": kn,
+                "b": foot_end,
+                "r": max(16.0, lc * 0.24),
+                "pts": [
+                    (kn[0] + 0.42 * (ak[0] - kn[0]), kn[1] + 0.42 * (ak[1] - kn[1])),
+                    (kn[0] + 0.78 * (ak[0] - kn[0]), kn[1] + 0.78 * (ak[1] - kn[1])),
+                ],
+            }
+
+    return zones
+
+
+def _zone_signed_distance(X, Y, zspec):
+    """Signed distance outside a zone's anatomical volume (negative inside, 0 on border, positive outside)."""
+    kind = zspec["kind"]
+    if kind == "circle":
+        cx, cy = zspec["c"]
+        return (np.hypot(X - cx, Y - cy) - float(zspec["r"])).astype(np.float32)
+    if kind == "poly":
+        return (_point_to_quad_signed_dist(X, Y, zspec["poly"]) - float(zspec["r"])).astype(np.float32)
+    ax, ay = zspec["a"]
+    bx, by = zspec["b"]
+    return (_point_to_segment_dist(X, Y, ax, ay, bx, by) - float(zspec["r"])).astype(np.float32)
+
+
+def _resolve_target_person_per_frame(num_frames, kps_list, has_track_data, avail_ids, selection_mode, person_indices, mask_np, mw, mh):
+    """Shared multi-person selector used by AnatomicalLimbSplitMask, AnatomicalBodyZoneMask, and PoseToSectionalPoints."""
+    per_frame_person = [None] * num_frames
+    if has_track_data and selection_mode == "track_id":
+        wanted = _parse_indices(person_indices, avail_ids)
+        for t in range(num_frames):
+            people = (kps_list[min(t, len(kps_list) - 1)] or {}).get("people") or []
+            for p in people:
+                if int(p.get("track_id", -1)) in wanted:
+                    per_frame_person[t] = p
+                    break
+    elif has_track_data and selection_mode == "auto_mask" and mask_np is not None:
+        votes = {}
+        prev_c = None
+        for t in range(num_frames):
+            fdict = kps_list[min(t, len(kps_list) - 1)] or {}
+            w = int(fdict.get("canvas_width") or mw)
+            h = int(fdict.get("canvas_height") or mh)
+            m2d = mask_np[min(t, mask_np.shape[0] - 1)]
+            best_tid, best_sc, best_c = None, -1.0, None
+            for p in fdict.get("people") or []:
+                sc, c = _score_person_against_mask(p, m2d, w, h, prev_center=prev_c)
+                if sc > best_sc:
+                    best_sc, best_tid, best_c = sc, int(p.get("track_id", -1)), c
+            if best_tid is not None and best_sc > 0.0:
+                votes[best_tid] = votes.get(best_tid, 0.0) + best_sc
+                prev_c = best_c
+        if votes:
+            winner = max(votes.items(), key=lambda kv: kv[1])[0]
+            for t in range(num_frames):
+                people = (kps_list[min(t, len(kps_list) - 1)] or {}).get("people") or []
+                for p in people:
+                    if int(p.get("track_id", -1)) == winner:
+                        per_frame_person[t] = p
+                        break
+    else:
+        prev_c = None
+        for t in range(num_frames):
+            fdict = kps_list[min(t, len(kps_list) - 1)] or {}
+            w = int(fdict.get("canvas_width") or mw)
+            h = int(fdict.get("canvas_height") or mh)
+            people = fdict.get("people") or []
+            if mask_np is not None:
+                m2d = mask_np[min(t, mask_np.shape[0] - 1)]
+                best_p, best_sc, best_c = None, -1.0, None
+                for p in people:
+                    sc, c = _score_person_against_mask(p, m2d, w, h, prev_center=prev_c)
+                    if sc > best_sc:
+                        best_sc, best_p, best_c = sc, p, c
+                if best_p is not None:
+                    per_frame_person[t] = best_p
+                    prev_c = best_c
+            elif people:
+                wanted = _parse_indices(person_indices, list(range(len(people))))
+                chosen = next((people[i] for i in range(len(people)) if i in wanted), people[0])
+                per_frame_person[t] = chosen
+    return per_frame_person
+
+
+def _smooth_full_body_tracks(num_frames, per_frame_person, kps_list, dst_w, dst_h, smooth_radius):
+    """Extract and temporally smooth all 18 COCO-18 joints (+ face/hand anchors) across the clip."""
+    raw_maps = []
+    for t in range(num_frames):
+        fdict = kps_list[min(t, len(kps_list) - 1)] or {}
+        w = int(fdict.get("canvas_width") or dst_w)
+        h = int(fdict.get("canvas_height") or dst_h)
+        raw_maps.append(_extract_18_and_extremities(per_frame_person[t], w, h, dst_w, dst_h))
+
+    smoothed_joints = {}
+    for jid in range(18):
+        raw_seq = [(rm[jid][0], rm[jid][1]) if jid in rm else None for rm in raw_maps]
+        smoothed_joints[jid] = _smooth_joint_track(raw_seq, int(smooth_radius))
+
+    # Build per-frame smoothed joint maps preserving face/hand details & original confidence
+    out_maps = []
+    for t in range(num_frames):
+        jm = {}
+        rm = raw_maps[t]
+        for jid in range(18):
+            sp = smoothed_joints[jid][t]
+            if sp is not None:
+                conf = rm[jid][2] if jid in rm else 0.35
+                jm[jid] = (sp[0], sp[1], conf)
+        for extra_k in ("face_center", "face_radius", "l_hand_pts", "r_hand_pts"):
+            if extra_k in rm:
+                jm[extra_k] = rm[extra_k]
+        out_maps.append(jm)
+    return out_maps, raw_maps
+
+
+# ---------------------------------------------------------------------------
+# Node 5: AnatomicalBodyZoneMask (Tier 1 — Full-Body 14-Zone Sectional Mask)
+# ---------------------------------------------------------------------------
+
+class AnatomicalBodyZoneMask:
+    CATEGORY = "Pose Track & Scale"
+    DESCRIPTION = (
+        "Full-body 14-zone anatomical sectional mask partitioner (head, neck, "
+        "chest, abs, left/right upper arm, forearm, hand, thigh, calf) driven "
+        "by temporally smoothed DWPose / PoseTrackAssignIDs skeletons — zero "
+        "extra VRAM or neural models. Click body parts directly on the AusBoss "
+        "body-map SVG to include or hold out any combination of zones. Uses "
+        "anatomical signed-volume distances with smooth softmax joint feathering "
+        "(joint_feather_px) so selected_mask + excluded_mask == body_mask with "
+        "zero seams at shoulders, elbows, wrists, neck, waist, or hips. Includes "
+        "upper_arm_extra_px to add localized bicep-peak headroom (+25-45px) "
+        "without expanding chest beads, face, or forearms."
+    )
+    SEARCH_ALIASES = [
+        "body zone mask",
+        "anatomical body mask",
+        "sectional body mask",
+        "part mask",
+        "14 zone mask",
+        "bicep headroom",
+        "chest mask",
+        "holdout limbs",
+    ]
+
+    @classmethod
+    def INPUT_TYPES(cls):
+        return {
+            "required": {
+                "body_mask": (
+                    "MASK",
+                    {
+                        "tooltip": (
+                            "Full or partial subject body mask batch (T, H, W) to "
+                            "partition into included vs. excluded anatomical zones."
+                        )
+                    },
+                ),
+                "selection_mode": (
+                    ["track_id", "auto_mask"],
+                    {
+                        "default": "track_id",
+                        "tooltip": (
+                            "How the target actor is selected in multi-person "
+                            "shots. track_id uses person_indices from "
+                            "PoseTrackAssignIDs; auto_mask votes clip-wide "
+                            "against body_mask."
+                        ),
+                    },
+                ),
+                "person_indices": (
+                    "STRING",
+                    {
+                        "default": "0",
+                        "tooltip": "Target Track ID (e.g. '0' or '1') when selection_mode is track_id.",
+                    },
+                ),
+                "include_zones": (
+                    "STRING",
+                    {
+                        "default": "chest,abs,l_upper_arm,r_upper_arm",
+                        "tooltip": (
+                            "Comma-separated body zones to include in selected_mask "
+                            "(click the body-map SVG or type zone IDs: head, neck, "
+                            "chest, abs, l_upper_arm, r_upper_arm, l_forearm, "
+                            "r_forearm, l_hand, r_hand, l_thigh, r_thigh, l_calf, "
+                            "r_calf; aliases: torso, biceps, forearms, hands, legs)."
+                        ),
+                    },
+                ),
+                "joint_feather_px": (
+                    "INT",
+                    {
+                        "default": 24,
+                        "min": 0,
+                        "max": 128,
+                        "step": 1,
+                        "tooltip": (
+                            "Smooth overlap feather width (in pixels) across every "
+                            "joint boundary between included and excluded zones "
+                            "(16-32px prevents seams at shoulders, elbows, neck, "
+                            "and waist; 0 = hard boundary)."
+                        ),
+                    },
+                ),
+                "temporal_smooth_radius": (
+                    "INT",
+                    {
+                        "default": 2,
+                        "min": 0,
+                        "max": 24,
+                        "step": 1,
+                        "tooltip": (
+                            "Gaussian temporal smoothing radius (in frames) across "
+                            "all 18 body joints (2 = 5-frame window) to eliminate "
+                            "DWPose joint jitter at zone boundaries."
+                        ),
+                    },
+                ),
+                "zone_expand_px": (
+                    "INT",
+                    {
+                        "default": 0,
+                        "min": -64,
+                        "max": 64,
+                        "step": 1,
+                        "tooltip": (
+                            "Optional morphological grow (+) or shrink (-) in pixels "
+                            "applied to selected_mask after partitioning."
+                        ),
+                    },
+                ),
+                "upper_arm_extra_px": (
+                    "INT",
+                    {
+                        "default": 0,
+                        "min": 0,
+                        "max": 96,
+                        "step": 1,
+                        "tooltip": (
+                            "Extra outward dilation (in pixels) applied ONLY to "
+                            "included upper arms (l_upper_arm / r_upper_arm) to "
+                            "create headroom for curled bicep peaks (+25-45px) "
+                            "without expanding chest ornaments, face, or forearms."
+                        ),
+                    },
+                ),
+                "partition_mode": (
+                    ["soft_partition", "capsule_isolated"],
+                    {
+                        "default": "soft_partition",
+                        "tooltip": (
+                            "soft_partition: exact partition of unity across all "
+                            "visible body zones (selected + excluded == body_mask, "
+                            "zero gaps). capsule_isolated: restricts selected_mask "
+                            "strictly within the included zones' geometric capsules."
+                        ),
+                    },
+                ),
+            },
+            "optional": {
+                "pose_track_data": (
+                    "POSE_TRACK_DATA",
+                    {"tooltip": "Preferred: cached persistent tracks from Pose Track Assign IDs."},
+                ),
+                "pose_keypoint": (
+                    "POSE_KEYPOINT",
+                    {"tooltip": "Fallback: raw POSE_KEYPOINT from DWPreprocessor."},
+                ),
+                "images": (
+                    "IMAGE",
+                    {"tooltip": "Optional source video batch for the color-coded debug_overlay."},
+                ),
+            },
+        }
+
+    RETURN_TYPES = ("MASK", "MASK", "MASK", "IMAGE")
+    RETURN_NAMES = ("selected_mask", "excluded_mask", "joint_seam_band_mask", "debug_overlay")
+    OUTPUT_TOOLTIPS = (
+        "Combined mask of all included anatomical zones (plus optional zone_expand_px and upper_arm_extra_px bicep headroom).",
+        "Holdout mask of all excluded body zones (exact complement of selected_mask in soft_partition mode).",
+        "Smooth overlap band peaking at 1.0 along every joint seam between included and excluded zones.",
+        "Color-coded diagnostic preview (teal = included zones, amber = excluded holdout, magenta = joint seam bands + smoothed skeleton).",
+    )
+    FUNCTION = "partition_body_zones"
+
+    def partition_body_zones(
+        self,
+        body_mask,
+        selection_mode="track_id",
+        person_indices="0",
+        include_zones="chest,abs,l_upper_arm,r_upper_arm",
+        joint_feather_px=24,
+        temporal_smooth_radius=2,
+        zone_expand_px=0,
+        upper_arm_extra_px=0,
+        partition_mode="soft_partition",
+        pose_track_data=None,
+        pose_keypoint=None,
+        images=None,
+    ):
+        if pose_track_data is None and pose_keypoint is None:
+            raise ValueError("Connect either 'pose_track_data' (from PoseTrackAssignIDs) or 'pose_keypoint' (from DWPreprocessor).")
+
+        if body_mask.ndim == 2:
+            body_mask = body_mask.unsqueeze(0)
+        mask_np = np.clip(body_mask.detach().cpu().numpy().astype(np.float32), 0.0, 1.0)
+        num_frames, mh, mw = mask_np.shape
+
+        has_track_data = pose_track_data is not None
+        if has_track_data:
+            kps_list = copy.deepcopy(pose_track_data.get("frames") or [])
+            avail_ids = list((pose_track_data.get("tracks") or {}).keys())
+        else:
+            kps_list = copy.deepcopy(pose_keypoint) if isinstance(pose_keypoint, list) else [copy.deepcopy(pose_keypoint)]
+            avail_ids = []
+
+        img_np = None
+        if images is not None:
+            arr = images.detach().cpu().numpy()
+            if arr.ndim == 3:
+                arr = arr[None, ...]
+            img_np = np.clip(arr * 255.0, 0, 255).astype(np.uint8)
+
+        inc_set = _parse_zone_set(include_zones)
+        per_frame_person = _resolve_target_person_per_frame(
+            num_frames, kps_list, has_track_data, avail_ids, selection_mode, person_indices, mask_np, mw, mh
+        )
+        smooth_maps, _ = _smooth_full_body_tracks(
+            num_frames, per_frame_person, kps_list, mw, mh, int(temporal_smooth_radius)
+        )
+
+        feather = float(max(0, int(joint_feather_px)))
+        tau = max(1.0, feather / 3.2)
+        k_expand = (
+            cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * abs(int(zone_expand_px)) + 1, 2 * abs(int(zone_expand_px)) + 1))
+            if int(zone_expand_px) != 0
+            else None
+        )
+        k_bicep = (
+            cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * int(upper_arm_extra_px) + 1, 2 * int(upper_arm_extra_px) + 1))
+            if int(upper_arm_extra_px) > 0
+            else None
+        )
+
+        out_sel, out_exc, out_seam, out_dbg = [], [], [], []
+        teal = np.array([0.18, 0.83, 0.75], dtype=np.float32)
+        amber = np.array([0.98, 0.57, 0.24], dtype=np.float32)
+        magenta = np.array([0.91, 0.47, 0.98], dtype=np.float32)
+
+        for t in range(num_frames):
+            m2d = mask_np[t]
+            zones = _build_zone_primitives(smooth_maps[t])
+            sel_m = np.zeros((mh, mw), dtype=np.float32)
+            exc_m = np.zeros((mh, mw), dtype=np.float32)
+            seam_m = np.zeros((mh, mw), dtype=np.float32)
+            bicep_only = np.zeros((mh, mw), dtype=np.float32)
+
+            ys_nz, xs_nz = np.where(m2d > 1e-3)
+            if len(ys_nz) > 0 and zones:
+                y0, y1 = int(ys_nz.min()), int(ys_nz.max()) + 1
+                x0, x1 = int(xs_nz.min()), int(xs_nz.max()) + 1
+                X = np.arange(x0, x1, dtype=np.float32)[None, :]
+                Y = np.arange(y0, y1, dtype=np.float32)[:, None]
+                m_crop = m2d[y0:y1, x0:x1]
+
+                z_names = list(zones.keys())
+                sd_stack = np.stack([_zone_signed_distance(X, Y, zones[zn]) for zn in z_names], axis=0)  # (Z, ch, cw)
+                inc_mask_bool = np.array([zn in inc_set for zn in z_names], dtype=bool)
+
+                if feather > 0.5:
+                    # Numerically stable softmax over -sd / tau
+                    logits = -sd_stack / tau
+                    logits -= logits.max(axis=0, keepdims=True)
+                    exps = np.exp(np.clip(logits, -40.0, 0.0))
+                    probs = exps / np.maximum(exps.sum(axis=0, keepdims=True), 1e-8)
+                else:
+                    best_idx = np.argmin(sd_stack, axis=0)
+                    probs = np.zeros_like(sd_stack, dtype=np.float32)
+                    for zi in range(len(z_names)):
+                        probs[zi] = (best_idx == zi).astype(np.float32)
+
+                w_inc = probs[inc_mask_bool].sum(axis=0) if inc_mask_bool.any() else np.zeros_like(m_crop)
+                w_inc = np.clip(w_inc, 0.0, 1.0)
+                w_exc = 1.0 - w_inc
+
+                if partition_mode == "capsule_isolated" and inc_mask_bool.any():
+                    min_inc_sd = sd_stack[inc_mask_bool].min(axis=0)
+                    gate = _smoothstep_falloff(min_inc_sd, 4.0, max(12.0, feather * 0.8 + 8.0)).astype(np.float32)
+                    w_inc = w_inc * gate
+
+                sel_m[y0:y1, x0:x1] = np.clip(m_crop * w_inc, 0.0, 1.0)
+                exc_m[y0:y1, x0:x1] = np.clip(m_crop * w_exc, 0.0, 1.0)
+                seam_m[y0:y1, x0:x1] = np.clip(m_crop * (4.0 * w_inc * (1.0 - w_inc)), 0.0, 1.0)
+
+                if k_bicep is not None:
+                    bicep_bool = np.array([zn in ("l_upper_arm", "r_upper_arm") and (zn in inc_set) for zn in z_names], dtype=bool)
+                    if bicep_bool.any():
+                        w_bi = np.clip(probs[bicep_bool].sum(axis=0), 0.0, 1.0)
+                        bicep_only[y0:y1, x0:x1] = np.clip(m_crop * w_bi, 0.0, 1.0)
+            elif len(ys_nz) > 0:
+                exc_m = m2d.copy()
+
+            if k_expand is not None:
+                if int(zone_expand_px) > 0:
+                    sel_m = cv2.dilate(sel_m, k_expand, iterations=1)
+                else:
+                    sel_m = cv2.erode(sel_m, k_expand, iterations=1)
+
+            if k_bicep is not None and float(bicep_only.max()) > 1e-4:
+                bicep_dil = cv2.dilate(bicep_only, k_bicep, iterations=1)
+                sel_m = np.maximum(sel_m, bicep_dil)
+
+            sel_m = np.clip(sel_m, 0.0, 1.0)
+            out_sel.append(sel_m)
+            out_exc.append(exc_m)
+            out_seam.append(seam_m)
+
+            # Debug visualization
+            if img_np is not None:
+                base = img_np[min(t, img_np.shape[0] - 1)].copy()
+                if base.shape[1] != mw or base.shape[0] != mh:
+                    base = cv2.resize(base, (mw, mh), interpolation=cv2.INTER_AREA)
+                dbg = base.astype(np.float32) / 255.0
+            else:
+                dbg = np.full((mh, mw, 3), (18 / 255.0, 24 / 255.0, 27 / 255.0), dtype=np.float32)
+
+            dbg = dbg * (1.0 - (sel_m * 0.45)[:, :, None]) + teal[None, None, :] * (sel_m * 0.45)[:, :, None]
+            dbg = dbg * (1.0 - (exc_m * 0.36)[:, :, None]) + amber[None, None, :] * (exc_m * 0.36)[:, :, None]
+            dbg = dbg * (1.0 - (seam_m * 0.70)[:, :, None]) + magenta[None, None, :] * (seam_m * 0.70)[:, :, None]
+            dbg_u8 = np.clip(dbg * 255.0, 0, 255).astype(np.uint8)
+
+            line_t = max(2, int(round(min(mw, mh) / 380.0)))
+            jm = smooth_maps[t]
+            for a, b in LIMB_SEQ:
+                if a in jm and b in jm:
+                    p1 = (int(round(jm[a][0])), int(round(jm[a][1])))
+                    p2 = (int(round(jm[b][0])), int(round(jm[b][1])))
+                    cv2.line(dbg_u8, p1, p2, (200, 225, 232), max(1, line_t - 1), cv2.LINE_AA)
+            for zn, zspec in zones.items():
+                if not zspec.get("pts"):
+                    continue
+                px, py = zspec["pts"][0]
+                col = (94, 234, 212) if zn in inc_set else (251, 146, 60)
+                cv2.circle(dbg_u8, (int(round(px)), int(round(py))), line_t + 2, col, -1, cv2.LINE_AA)
+            out_dbg.append(dbg_u8.astype(np.float32) / 255.0)
+
+        return (
+            torch.from_numpy(np.stack(out_sel, axis=0)),
+            torch.from_numpy(np.stack(out_exc, axis=0)),
+            torch.from_numpy(np.stack(out_seam, axis=0)),
+            torch.from_numpy(np.stack(out_dbg, axis=0)),
+        )
+
+
+# ---------------------------------------------------------------------------
+# Node 6: PoseToSectionalPoints (Tier 3 — Auto Best-Frame SeC-4B Point Seeder)
+# ---------------------------------------------------------------------------
+
+class PoseToSectionalPoints:
+    CATEGORY = "Pose Track & Scale"
+    DESCRIPTION = (
+        "Automatically picks the sharpest, least-occluded frame in a clip "
+        "(best_frame_idx) and generates SeCVideoSegmentation-ready JSON "
+        "positive_points, negative_points, and KJNodes bbox straight from "
+        "DWPreprocessor / PoseTrackAssignIDs skeletons — zero manual clicking. "
+        "Click body parts on the AusBoss body-map SVG to mark Positive (+) "
+        "target zones vs. Negative (-) holdout zones. In auto_best_uncrossed "
+        "mode, scores every frame by joint confidence, maximum separation "
+        "between positive and negative limbs (uncrossed arms), and minimum "
+        "keypoint motion velocity (lowest motion blur), then enforces "
+        "min_clearance_px so conflicting points never overlap. Wire directly "
+        "into SeCVideoSegmentation (set tracking_direction = bidirectional "
+        "whenever best_frame_idx > 0)."
+    )
+    SEARCH_ALIASES = [
+        "pose to points",
+        "auto points",
+        "sec points",
+        "sectional points",
+        "positive negative points",
+        "auto seed sec",
+        "points generator",
+    ]
+
+    @classmethod
+    def INPUT_TYPES(cls):
+        return {
+            "required": {
+                "selection_mode": (
+                    ["track_id", "auto_mask"],
+                    {
+                        "default": "track_id",
+                        "tooltip": (
+                            "How the target person is selected in multi-person "
+                            "shots. track_id uses person_indices from "
+                            "PoseTrackAssignIDs; auto_mask matches target_mask."
+                        ),
+                    },
+                ),
+                "person_indices": (
+                    "STRING",
+                    {
+                        "default": "0",
+                        "tooltip": "Target Track ID (e.g. '0' or '1') when selection_mode is track_id.",
+                    },
+                ),
+                "positive_zones": (
+                    "STRING",
+                    {
+                        "default": "chest,abs,l_upper_arm,r_upper_arm",
+                        "tooltip": (
+                            "Body zones where GREEN positive (+) points are placed "
+                            "for SeC-4B / SAM 3.1 to track (click zones teal on the "
+                            "body-map SVG)."
+                        ),
+                    },
+                ),
+                "negative_zones": (
+                    "STRING",
+                    {
+                        "default": "head,l_forearm,r_forearm,l_hand,r_hand,l_thigh,r_thigh",
+                        "tooltip": (
+                            "Body zones where RED negative (-) holdout points are "
+                            "placed to actively repel SeC-4B from head, forearms, "
+                            "hands, or lower garments (click zones red on the SVG)."
+                        ),
+                    },
+                ),
+                "frame_select_mode": (
+                    ["auto_best_uncrossed", "manual_frame"],
+                    {
+                        "default": "auto_best_uncrossed",
+                        "tooltip": (
+                            "auto_best_uncrossed: scans every frame and picks the "
+                            "one with highest joint confidence, widest separation "
+                            "between (+) and (-) zones (uncrossed limbs), and lowest "
+                            "motion blur. manual_frame: uses manual_frame_idx."
+                        ),
+                    },
+                ),
+                "manual_frame_idx": (
+                    "INT",
+                    {
+                        "default": 0,
+                        "min": 0,
+                        "max": 99999,
+                        "step": 1,
+                        "tooltip": "Zero-based frame index used when frame_select_mode is manual_frame.",
+                    },
+                ),
+                "points_per_zone": (
+                    "INT",
+                    {
+                        "default": 2,
+                        "min": 1,
+                        "max": 4,
+                        "step": 1,
+                        "tooltip": (
+                            "How many sample points to emit per active zone (1 = "
+                            "center only; 2 = 2 balanced anchor points along each "
+                            "limb/torso zone; 3-4 = denser coverage)."
+                        ),
+                    },
+                ),
+                "min_clearance_px": (
+                    "INT",
+                    {
+                        "default": 24,
+                        "min": 0,
+                        "max": 200,
+                        "step": 2,
+                        "tooltip": (
+                            "Minimum pixel distance required between any negative "
+                            "point and any positive point (drops close conflicts so "
+                            "SeC-4B never gets contradictory prompts on one limb)."
+                        ),
+                    },
+                ),
+                "bbox_pad_px": (
+                    "INT",
+                    {
+                        "default": 28,
+                        "min": 0,
+                        "max": 256,
+                        "step": 4,
+                        "tooltip": "Pixel padding added around the positive zones to form the optional SeC-4B bbox.",
+                    },
+                ),
+            },
+            "optional": {
+                "pose_track_data": (
+                    "POSE_TRACK_DATA",
+                    {"tooltip": "Preferred: cached persistent tracks from Pose Track Assign IDs."},
+                ),
+                "pose_keypoint": (
+                    "POSE_KEYPOINT",
+                    {"tooltip": "Fallback: raw POSE_KEYPOINT from DWPreprocessor."},
+                ),
+                "images": (
+                    "IMAGE",
+                    {
+                        "tooltip": (
+                            "Recommended: source video batch fed to SeCVideoSegmentation. "
+                            "Ensures point coordinates match exact video (W, H) and "
+                            "draws the visual preview_frame."
+                        )
+                    },
+                ),
+                "target_mask": (
+                    "MASK",
+                    {"tooltip": "Optional mask for auto_mask person voting."},
+                ),
+            },
+        }
+
+    RETURN_TYPES = ("STRING", "STRING", "BBOX", "INT", "IMAGE")
+    RETURN_NAMES = ("positive_points", "negative_points", "bbox", "best_frame_idx", "preview_frame")
+    OUTPUT_TOOLTIPS = (
+        "JSON array of positive point dicts [{\"x\": ..., \"y\": ...}] — wire directly into SeCVideoSegmentation.positive_points.",
+        "JSON array of negative holdout point dicts [{\"x\": ..., \"y\": ...}] — wire directly into SeCVideoSegmentation.negative_points.",
+        "KJNodes-format bounding box [{\"startX\", \"startY\", \"endX\", \"endY\"}] around positive zones — wire into SeCVideoSegmentation.bbox (optional).",
+        "Auto-selected cleanest uncrossed frame index (or clamped manual_frame_idx) — wire directly into SeCVideoSegmentation.annotation_frame_idx.",
+        "Annotated preview of the selected seed frame showing green (+) points, red (-) points, cyan bbox, and frame score HUD.",
+    )
+    FUNCTION = "generate_points"
+
+    def _sample_zone_points(self, zspec, count):
+        pts = list(zspec.get("pts") or [])
+        if zspec["kind"] == "seg" and count > len(pts):
+            ax, ay = zspec["a"]
+            bx, by = zspec["b"]
+            pts = [
+                (ax + ((i + 1.0) / (count + 1.0)) * (bx - ax), ay + ((i + 1.0) / (count + 1.0)) * (by - ay))
+                for i in range(count)
+            ]
+        return pts[:max(1, count)]
+
+    def generate_points(
+        self,
+        selection_mode="track_id",
+        person_indices="0",
+        positive_zones="chest,abs,l_upper_arm,r_upper_arm",
+        negative_zones="head,l_forearm,r_forearm,l_hand,r_hand,l_thigh,r_thigh",
+        frame_select_mode="auto_best_uncrossed",
+        manual_frame_idx=0,
+        points_per_zone=2,
+        min_clearance_px=24,
+        bbox_pad_px=28,
+        pose_track_data=None,
+        pose_keypoint=None,
+        images=None,
+        target_mask=None,
+    ):
+        if pose_track_data is None and pose_keypoint is None:
+            raise ValueError("Connect either 'pose_track_data' (from PoseTrackAssignIDs) or 'pose_keypoint' (from DWPreprocessor).")
+
+        has_track_data = pose_track_data is not None
+        if has_track_data:
+            kps_list = copy.deepcopy(pose_track_data.get("frames") or [])
+            avail_ids = list((pose_track_data.get("tracks") or {}).keys())
+        else:
+            kps_list = copy.deepcopy(pose_keypoint) if isinstance(pose_keypoint, list) else [copy.deepcopy(pose_keypoint)]
+            avail_ids = []
+
+        img_np = None
+        if images is not None:
+            arr = images.detach().cpu().numpy()
+            if arr.ndim == 3:
+                arr = arr[None, ...]
+            img_np = np.clip(arr * 255.0, 0, 255).astype(np.uint8)
+
+        mask_np = None
+        if target_mask is not None:
+            if target_mask.ndim == 2:
+                target_mask = target_mask.unsqueeze(0)
+            mask_np = np.clip(target_mask.detach().cpu().numpy().astype(np.float32), 0.0, 1.0)
+
+        first_f = kps_list[0] if kps_list else {}
+        out_w = int(img_np.shape[2]) if img_np is not None else int(first_f.get("canvas_width") or 512)
+        out_h = int(img_np.shape[1]) if img_np is not None else int(first_f.get("canvas_height") or 512)
+        num_frames = max(len(kps_list), img_np.shape[0] if img_np is not None else 0, 1)
+
+        pos_set = _parse_zone_set(positive_zones)
+        neg_set = _parse_zone_set(negative_zones) - pos_set  # positive wins on accidental duplicate
+
+        per_frame_person = _resolve_target_person_per_frame(
+            num_frames, kps_list, has_track_data, avail_ids, selection_mode, person_indices, mask_np, out_w, out_h
+        )
+        # Light smoothing (radius=1) purely for velocity/stability estimation; points use exact raw/lightly-smoothed coords
+        smooth_maps, raw_maps = _smooth_full_body_tracks(num_frames, per_frame_person, kps_list, out_w, out_h, 1)
+
+        # Score every frame when auto_best_uncrossed is active
+        def eval_frame(t):
+            jm = raw_maps[t] if raw_maps[t] else smooth_maps[t]
+            zones = _build_zone_primitives(jm)
+            p_pts, n_pts = [], []
+            for zn in pos_set:
+                if zn in zones:
+                    p_pts.extend(self._sample_zone_points(zones[zn], int(points_per_zone)))
+            for zn in neg_set:
+                if zn in zones:
+                    n_pts.extend(self._sample_zone_points(zones[zn], int(points_per_zone)))
+
+            if not p_pts:
+                return -1e6, p_pts, n_pts, zones
+
+            # 1. Coverage & joint confidence
+            pos_cov = sum(1 for zn in pos_set if zn in zones) / max(1.0, float(len(pos_set)))
+            neg_cov = sum(1 for zn in neg_set if zn in zones) / max(1.0, float(len(neg_set))) if neg_set else 1.0
+            confs = [jm[k][2] for k in range(18) if k in jm]
+            mean_conf = float(np.mean(confs)) if confs else 0.0
+
+            # 2. Anti-occlusion separation margin between positive and negative points
+            if n_pts:
+                min_sep = min(math.hypot(px - nx, py - ny) for (px, py) in p_pts for (nx, ny) in n_pts)
+            else:
+                min_sep = float(min(out_w, out_h)) * 0.25
+            sep_norm = min(1.0, min_sep / max(24.0, float(min(out_w, out_h)) * 0.14))
+
+            # 3. Low motion-blur bonus (central keypoint velocity)
+            t_prev = max(0, t - 1)
+            t_next = min(num_frames - 1, t + 1)
+            vels = []
+            for jid in range(18):
+                if jid in smooth_maps[t_prev] and jid in smooth_maps[t_next]:
+                    p0, p1 = smooth_maps[t_prev][jid], smooth_maps[t_next][jid]
+                    vels.append(math.hypot(p1[0] - p0[0], p1[1] - p0[1]) * 0.5)
+            mean_vel = float(np.mean(vels)) if vels else 0.0
+            still_score = max(0.0, 1.0 - mean_vel / max(8.0, float(min(out_w, out_h)) * 0.025))
+
+            total_score = 0.35 * pos_cov + 0.15 * neg_cov + 0.15 * mean_conf + 0.25 * sep_norm + 0.10 * still_score
+            return float(total_score), p_pts, n_pts, zones
+
+        if frame_select_mode == "manual_frame":
+            best_t = max(0, min(int(manual_frame_idx), num_frames - 1))
+            best_score, pos_raw, neg_raw, best_zones = eval_frame(best_t)
+        else:
+            best_t, best_score = 0, -1e9
+            pos_raw, neg_raw, best_zones = [], [], {}
+            for t in range(num_frames):
+                sc, pp, np_, zz = eval_frame(t)
+                if sc > best_score:
+                    best_score, best_t, pos_raw, neg_raw, best_zones = sc, t, pp, np_, zz
+
+        # Clamp strictly inside [1, out_w - 2] x [1, out_h - 2] for SeCVideoSegmentation.parse_points()
+        def clamp_pt(p):
+            return (
+                round(float(np.clip(p[0], 1.0, max(1.0, out_w - 2.0))), 1),
+                round(float(np.clip(p[1], 1.0, max(1.0, out_h - 2.0))), 1),
+            )
+
+        pos_clean = [clamp_pt(p) for p in pos_raw]
+        clr = float(max(0, int(min_clearance_px)))
+        neg_clean = []
+        for np_pt in [clamp_pt(p) for p in neg_raw]:
+            if pos_clean and clr > 0.0:
+                if min(math.hypot(np_pt[0] - pp[0], np_pt[1] - pp[1]) for pp in pos_clean) < clr:
+                    continue
+            neg_clean.append(np_pt)
+
+        pos_json = json.dumps([{"x": x, "y": y} for (x, y) in pos_clean]) if pos_clean else ""
+        neg_json = json.dumps([{"x": x, "y": y} for (x, y) in neg_clean]) if neg_clean else ""
+
+        # Compute KJNodes-compatible BBOX around positive zones (with anatomical radius + padding)
+        pad = float(max(0, int(bbox_pad_px)))
+        bx_pts = []
+        for zn in pos_set:
+            z = best_zones.get(zn)
+            if not z:
+                continue
+            r = float(z.get("r", 20.0))
+            if z["kind"] == "poly":
+                for vx, vy in z["poly"]:
+                    bx_pts.extend([(vx - r, vy - r), (vx + r, vy + r)])
+            elif z["kind"] == "circle":
+                cx, cy = z["c"]
+                bx_pts.extend([(cx - r, cy - r), (cx + r, cy + r)])
+            else:
+                for vx, vy in (z["a"], z["b"]):
+                    bx_pts.extend([(vx - r, vy - r), (vx + r, vy + r)])
+        if not bx_pts and pos_clean:
+            bx_pts = pos_clean
+        if bx_pts:
+            x1 = int(max(0, math.floor(min(p[0] for p in bx_pts) - pad)))
+            y1 = int(max(0, math.floor(min(p[1] for p in bx_pts) - pad)))
+            x2 = int(min(out_w - 1, math.ceil(max(p[0] for p in bx_pts) + pad)))
+            y2 = int(min(out_h - 1, math.ceil(max(p[1] for p in bx_pts) + pad)))
+            bbox_out = [{"startX": x1, "startY": y1, "endX": x2, "endY": y2}]
+        else:
+            bbox_out = [{"startX": 0, "startY": 0, "endX": out_w - 1, "endY": out_h - 1}]
+
+        # Render annotated preview_frame
+        if img_np is not None:
+            prev = img_np[min(best_t, img_np.shape[0] - 1)].copy()
+            if prev.shape[1] != out_w or prev.shape[0] != out_h:
+                prev = cv2.resize(prev, (out_w, out_h), interpolation=cv2.INTER_AREA)
+        else:
+            prev = np.full((out_h, out_w, 3), (18, 24, 27), dtype=np.uint8)
+
+        b0 = bbox_out[0]
+        cv2.rectangle(prev, (b0["startX"], b0["startY"]), (b0["endX"], b0["endY"]), (45, 212, 191), 2, cv2.LINE_AA)
+        dot_r = max(5, int(round(min(out_w, out_h) / 140.0)))
+        for idx, (x, y) in enumerate(pos_clean):
+            pt_i = (int(round(x)), int(round(y)))
+            cv2.circle(prev, pt_i, dot_r + 2, (255, 255, 255), -1, cv2.LINE_AA)
+            cv2.circle(prev, pt_i, dot_r, (34, 197, 94), -1, cv2.LINE_AA)
+            cv2.putText(prev, "+", (pt_i[0] - 4, pt_i[1] + 4), cv2.FONT_HERSHEY_SIMPLEX, 0.45, (10, 20, 14), 1, cv2.LINE_AA)
+        for idx, (x, y) in enumerate(neg_clean):
+            pt_i = (int(round(x)), int(round(y)))
+            cv2.circle(prev, pt_i, dot_r + 2, (255, 255, 255), -1, cv2.LINE_AA)
+            cv2.circle(prev, pt_i, dot_r, (239, 68, 68), -1, cv2.LINE_AA)
+            cv2.putText(prev, "-", (pt_i[0] - 4, pt_i[1] + 4), cv2.FONT_HERSHEY_SIMPLEX, 0.45, (255, 255, 255), 1, cv2.LINE_AA)
+
+        hud = f"Seed Frame {best_t}/{num_frames - 1}  |  +{len(pos_clean)} pos / -{len(neg_clean)} neg  |  Score {max(0.0, best_score):.2f}"
+        cv2.rectangle(prev, (8, 8), (min(out_w - 8, 8 + len(hud) * 10 + 18), 38), (12, 22, 26), -1)
+        cv2.putText(prev, hud, (16, 28), cv2.FONT_HERSHEY_SIMPLEX, 0.56, (94, 234, 212), 1, cv2.LINE_AA)
+
+        prev_t = torch.from_numpy((prev.astype(np.float32) / 255.0)[None, ...])
+        return (pos_json, neg_json, bbox_out, int(best_t), prev_t)
+
+
 NODE_CLASS_MAPPINGS = {
     "PoseTrackAssignIDs": PoseTrackAssignIDs,
     "PoseTrackPreview": PoseTrackPreview,
     "FootAnchoredPoseAndMaskScale": FootAnchoredPoseAndMaskScale,
+    "AnatomicalLimbSplitMask": AnatomicalLimbSplitMask,
+    "AnatomicalBodyZoneMask": AnatomicalBodyZoneMask,
+    "PoseToSectionalPoints": PoseToSectionalPoints,
 }
 
 NODE_DISPLAY_NAME_MAPPINGS = {
     "PoseTrackAssignIDs": "Pose Track Assign IDs",
     "PoseTrackPreview": "Pose Track Preview",
     "FootAnchoredPoseAndMaskScale": "Foot-Anchored Pose & Mask Scale",
+    "AnatomicalLimbSplitMask": "Anatomical Limb Split Mask (Elbow)",
+    "AnatomicalBodyZoneMask": "Anatomical Body Zone Mask (14-Zone)",
+    "PoseToSectionalPoints": "Pose to Sectional Points (SeC-4B Auto-Seed)",
 }

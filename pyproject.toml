@@ -1,7 +1,7 @@
 [project]
 name = "comfyui-foot-anchored-pose-scale"
-description = "3-node persistent multi-person DWPose tracker, ID preview, and foot-anchored pose & mask scaling suite with AusBoss-style UI."
-version = "1.0.0"
+description = "6-node persistent multi-person DWPose tracker, ID preview, foot-anchored pose & mask scaling, elbow limb splitter, 14-zone anatomical body-map masker, and auto best-frame SeC-4B point seeder with AusBoss-style UI."
+version = "1.1.0"
 license = { file = "LICENSE" }
 dependencies = []
 
