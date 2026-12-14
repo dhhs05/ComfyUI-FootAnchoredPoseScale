@@ -353,6 +353,11 @@ const CSS = `
   stroke: #f87171;
   filter: drop-shadow(0 0 3px rgba(248, 113, 113, 0.35));
 }
+.vfx-zone-shape.auto-neg {
+  fill: rgba(153, 27, 27, 0.36);
+  stroke: #fca5a5;
+  stroke-dasharray: 2.5 2;
+}
 .vfx-zone-shape.neg:hover {
   fill: #b91c1c;
   stroke: #fca5a5;
@@ -1910,6 +1915,23 @@ const ZONE_ALIASES_JS = {
   all: ALL_BODY_ZONES,
 };
 
+const ZONE_ADJACENCY_JS = {
+  head: ["neck", "chest"],
+  neck: ["head", "chest", "l_upper_arm", "r_upper_arm"],
+  chest: ["neck", "abs", "l_upper_arm", "r_upper_arm", "head"],
+  abs: ["chest", "l_thigh", "r_thigh", "l_forearm", "r_forearm"],
+  l_upper_arm: ["chest", "neck", "l_forearm", "abs"],
+  r_upper_arm: ["chest", "neck", "r_forearm", "abs"],
+  l_forearm: ["l_upper_arm", "l_hand", "chest", "abs"],
+  r_forearm: ["r_upper_arm", "r_hand", "chest", "abs"],
+  l_hand: ["l_forearm", "l_thigh", "abs"],
+  r_hand: ["r_forearm", "r_thigh", "abs"],
+  l_thigh: ["abs", "r_thigh", "l_calf", "l_hand"],
+  r_thigh: ["abs", "l_thigh", "r_calf", "r_hand"],
+  l_calf: ["l_thigh", "r_calf"],
+  r_calf: ["r_thigh", "l_calf"],
+};
+
 // Viewer-facing silhouette: Subject's anatomical Right (r_*) on Viewer Left,
 // Subject's anatomical Left (l_*) on Viewer Right.
 const BODY_MAP_SHAPES = [
@@ -2027,12 +2049,13 @@ function makeInteractiveBodyMap({ mode, onClickZone, onRightClickZone }) {
 
   stage.append(svg, hint);
 
-  const renderStates = (primarySet, negativeSet = null) => {
+  const renderStates = (primarySet, negativeSet = null, autoNegSet = null) => {
     for (const [id, el] of Object.entries(shapeEls)) {
-      el.classList.remove("inc", "pos", "neg");
+      el.classList.remove("inc", "pos", "neg", "auto-neg");
       if (mode === "tristate") {
         if (primarySet.has(id)) el.classList.add("pos");
         else if (negativeSet && negativeSet.has(id)) el.classList.add("neg");
+        else if (autoNegSet && autoNegSet.has(id)) el.classList.add("auto-neg");
       } else {
         if (primarySet.has(id)) el.classList.add("inc");
       }
@@ -2055,8 +2078,23 @@ function buildBodyZonePanel(node) {
   const wExpand = getW("zone_expand_px");
   const wBicepExtra = getW("upper_arm_extra_px");
   const wPartMode = getW("partition_mode");
+  const wLimbGuard = getW("occluding_limb_guard");
+  const wSurfFilter = getW("surface_filter");
+  const wSkinTol = getW("skin_tolerance");
 
-  [wSelMode, wIndices, wIncZones, wFeather, wSmooth, wExpand, wBicepExtra, wPartMode].forEach(hideRealWidget);
+  [
+    wSelMode,
+    wIndices,
+    wIncZones,
+    wFeather,
+    wSmooth,
+    wExpand,
+    wBicepExtra,
+    wPartMode,
+    wLimbGuard,
+    wSurfFilter,
+    wSkinTol,
+  ].forEach(hideRealWidget);
 
   const root = document.createElement("div");
   root.className = "vfx-ab-root";
@@ -2319,7 +2357,83 @@ function buildBodyZonePanel(node) {
   });
 
   tuneCard.append(tuneLbl, gridA, gridB, partRow);
-  root.append(selCard, mapCard, tuneCard);
+
+  // --- CARD 4: Occlusion Guard & Surface Filter (Skin vs. Clothing / Arm Guards) ---
+  const surfCard = document.createElement("div");
+  surfCard.className = "vfx-ab-card";
+
+  const surfHead = document.createElement("div");
+  surfHead.className = "vfx-ab-row";
+  const surfLbl = document.createElement("span");
+  surfLbl.className = "vfx-ab-label";
+  surfLbl.textContent = "Occlusion Guard & Surface";
+  surfLbl.title = widgetTooltip(node, "surface_filter", wSurfFilter);
+
+  const limbGuardBtn = document.createElement("button");
+  limbGuardBtn.type = "button";
+  limbGuardBtn.className = "vfx-ab-pill";
+  limbGuardBtn.style.flex = "0 0 auto";
+  limbGuardBtn.style.padding = "3px 8px";
+  limbGuardBtn.textContent = "FG Hand/Limb Guard";
+  limbGuardBtn.title = widgetTooltip(node, "occluding_limb_guard", wLimbGuard);
+  limbGuardBtn.addEventListener("pointerdown", (e) => e.stopPropagation());
+  limbGuardBtn.onclick = (e) => {
+    e.stopPropagation();
+    setWidgetValue(node, wLimbGuard, !Boolean(wLimbGuard?.value));
+    syncUI();
+  };
+  surfHead.append(surfLbl, limbGuardBtn);
+
+  const surfRow = document.createElement("div");
+  surfRow.className = "vfx-ab-pills";
+  const surfBtns = [
+    {
+      val: "all_pixels",
+      label: "All (Skin+Cloth)",
+      tip: "Keep all pixels inside body_mask for selected zones (bare skin + clothing + arm guards).",
+    },
+    {
+      val: "bare_skin_only",
+      label: "Bare Skin",
+      tip: "Auto-calibrates skin color from the actor's face/neck to keep ONLY bare skin and send arm guards / garments to excluded_mask (requires images wired).",
+    },
+    {
+      val: "clothing_gear_only",
+      label: "Cloth / Gear",
+      tip: "Isolates ONLY clothing, arm guards, or accessories inside selected zones and sends bare skin to excluded_mask (requires images wired).",
+    },
+  ].map((opt) => {
+    const b = document.createElement("button");
+    b.type = "button";
+    b.className = "vfx-ab-pill";
+    b.textContent = opt.label;
+    b.title = opt.tip;
+    b.addEventListener("pointerdown", (e) => e.stopPropagation());
+    b.onclick = (e) => {
+      e.stopPropagation();
+      setWidgetValue(node, wSurfFilter, opt.val);
+      syncUI();
+    };
+    surfRow.appendChild(b);
+    return { ...opt, btn: b };
+  });
+
+  const sSkinTol = makeScrubSlider({
+    label: "Skin Tolerance",
+    min: 0.1,
+    max: 1.0,
+    hardMin: 0.1,
+    hardMax: 1.0,
+    step: 0.05,
+    isInt: false,
+    formatVal: (v) => Number(v).toFixed(2),
+    getVal: () => Number(wSkinTol?.value ?? 0.5),
+    onChange: (v) => setWidgetValue(node, wSkinTol, v),
+    tooltip: widgetTooltip(node, "skin_tolerance", wSkinTol),
+  });
+
+  surfCard.append(surfHead, surfRow, sSkinTol.el);
+  root.append(selCard, mapCard, tuneCard, surfCard);
 
   const syncIdPills = () => {
     const isTrack = String(wSelMode?.value ?? "track_id") === "track_id";
@@ -2342,6 +2456,9 @@ function buildBodyZonePanel(node) {
     zone_expand_px: 0,
     upper_arm_extra_px: 0,
     partition_mode: "soft_partition",
+    occluding_limb_guard: true,
+    surface_filter: "all_pixels",
+    skin_tolerance: 0.5,
   };
 
   const syncUI = () => {
@@ -2366,9 +2483,18 @@ function buildBodyZonePanel(node) {
 
     const pm = String(wPartMode?.value || "soft_partition");
     partBtns.forEach(({ val, btn }) => btn.classList.toggle("active", pm === val));
+
+    const guardOn = Boolean(wLimbGuard?.value ?? true);
+    limbGuardBtn.classList.toggle("active", guardOn);
+    limbGuardBtn.textContent = guardOn ? "FG Hand Guard: ON" : "FG Hand Guard: OFF";
+
+    const sf = String(wSurfFilter?.value || "all_pixels");
+    surfBtns.forEach(({ val, btn }) => btn.classList.toggle("active", sf === val));
+    sSkinTol.render(Number(wSkinTol?.value ?? 0.5));
+    sSkinTol.el.classList.toggle("vfx-ab-dim", sf === "all_pixels");
   };
 
-  return { root, syncUI, minHeight: 454 };
+  return { root, syncUI, minHeight: 545 };
 }
 
 // ---------------------------------------------------------------------------
@@ -2385,8 +2511,9 @@ function buildSectionalPointsPanel(node) {
   const wPtsPerZone = getW("points_per_zone");
   const wClearance = getW("min_clearance_px");
   const wBboxPad = getW("bbox_pad_px");
+  const wAutoNeg = getW("auto_negative_mode");
 
-  [wSelMode, wIndices, wPosZones, wNegZones, wFrameMode, wManualFrame, wPtsPerZone, wClearance, wBboxPad].forEach(
+  [wSelMode, wIndices, wPosZones, wNegZones, wFrameMode, wManualFrame, wPtsPerZone, wClearance, wBboxPad, wAutoNeg].forEach(
     hideRealWidget
   );
 
@@ -2577,7 +2704,7 @@ function buildSectionalPointsPanel(node) {
   legend.innerHTML =
     `<span class="vfx-ab-legend-item"><span class="vfx-ab-legend-dot" style="background:#4ade80"></span>+ Pos</span>` +
     `<span class="vfx-ab-legend-item"><span class="vfx-ab-legend-dot" style="background:#f87171"></span>− Neg</span>` +
-    `<span class="vfx-ab-legend-item"><span class="vfx-ab-legend-dot" style="background:#2c4650"></span>Off</span>`;
+    `<span class="vfx-ab-legend-item"><span class="vfx-ab-legend-dot" style="background:rgba(248,113,113,0.45);border:1px dashed #fca5a5;"></span>Auto−</span>`;
 
   sideCol.append(presetCol, legend);
   mapWrap.append(bodyMap.el, sideCol);
@@ -2681,7 +2808,47 @@ function buildSectionalPointsPanel(node) {
   });
   gridB.append(sClear.el, sBboxPad.el);
 
-  seedCard.append(seedLbl, frameRow, gridA, gridB);
+  const autoNegLbl = document.createElement("span");
+  autoNegLbl.className = "vfx-ab-label";
+  autoNegLbl.style.marginTop = "2px";
+  autoNegLbl.textContent = "Auto Nearby Negatives (Anti-Bleed)";
+  autoNegLbl.title = widgetTooltip(node, "auto_negative_mode", wAutoNeg);
+
+  const autoNegRow = document.createElement("div");
+  autoNegRow.className = "vfx-ab-pills";
+  const autoNegBtns = [
+    {
+      val: "adjacent_zones",
+      label: "Nearby Auto −",
+      tip: "Automatically adds red (−) points on neighboring body zones + joint creases + nearby actors so SeC-4B doesn't bleed into chest/torso/hands.",
+    },
+    {
+      val: "all_unselected",
+      label: "All Other −",
+      tip: "Treats every unselected body zone as negative (−) holdout for maximum limb isolation.",
+    },
+    {
+      val: "manual_only",
+      label: "Manual Only",
+      tip: "Emits negative points ONLY on red (−) zones you clicked manually.",
+    },
+  ].map((opt) => {
+    const b = document.createElement("button");
+    b.type = "button";
+    b.className = "vfx-ab-pill";
+    b.textContent = opt.label;
+    b.title = opt.tip;
+    b.addEventListener("pointerdown", (e) => e.stopPropagation());
+    b.onclick = (e) => {
+      e.stopPropagation();
+      setWidgetValue(node, wAutoNeg, opt.val);
+      syncUI();
+    };
+    autoNegRow.appendChild(b);
+    return { ...opt, btn: b };
+  });
+
+  seedCard.append(seedLbl, frameRow, gridA, gridB, autoNegLbl, autoNegRow);
   root.append(selCard, mapCard, seedCard);
 
   const syncIdPills = () => {
@@ -2706,6 +2873,7 @@ function buildSectionalPointsPanel(node) {
     points_per_zone: 2,
     min_clearance_px: 24,
     bbox_pad_px: 28,
+    auto_negative_mode: "adjacent_zones",
   };
 
   const syncUI = () => {
@@ -2718,8 +2886,29 @@ function buildSectionalPointsPanel(node) {
     const posSet = parseZoneSet(wPosZones?.value);
     const negSet = parseZoneSet(wNegZones?.value);
     for (const z of posSet) negSet.delete(z);
-    pnBadge.textContent = `+${posSet.size} / −${negSet.size} Zones`;
-    bodyMap.renderStates(posSet, negSet);
+
+    const anm = String(wAutoNeg?.value || "adjacent_zones");
+    autoNegBtns.forEach(({ val, btn }) => btn.classList.toggle("active", anm === val));
+    const autoNegSet = new Set();
+    if (posSet.size > 0) {
+      if (anm === "adjacent_zones") {
+        for (const z of posSet) {
+          for (const nb of ZONE_ADJACENCY_JS[z] || []) {
+            if (!posSet.has(nb) && !negSet.has(nb)) autoNegSet.add(nb);
+          }
+        }
+      } else if (anm === "all_unselected") {
+        for (const z of ALL_BODY_ZONES) {
+          if (!posSet.has(z) && !negSet.has(z)) autoNegSet.add(z);
+        }
+      }
+    }
+
+    const totalNeg = negSet.size + autoNegSet.size;
+    pnBadge.textContent = autoNegSet.size > 0
+      ? `+${posSet.size} / −${totalNeg} (${autoNegSet.size} Auto)`
+      : `+${posSet.size} / −${negSet.size} Zones`;
+    bodyMap.renderStates(posSet, negSet, autoNegSet);
     presetBtns.forEach(({ pos, neg, btn }) => btn.classList.toggle("active", setsEqual(posSet, pos) && setsEqual(negSet, neg)));
 
     const fm = String(wFrameMode?.value || "auto_best_uncrossed");
@@ -2732,7 +2921,7 @@ function buildSectionalPointsPanel(node) {
     sBboxPad.render(Number(wBboxPad?.value ?? 28));
   };
 
-  return { root, syncUI, minHeight: 458 };
+  return { root, syncUI, minHeight: 515 };
 }
 
 // ---------------------------------------------------------------------------
@@ -2751,9 +2940,9 @@ app.registerExtension({
     } else if (nodeData.name === "AnatomicalLimbSplitMask") {
       attachAusBossTheme(nodeType, buildLimbSplitPanel, [375, 520]);
     } else if (nodeData.name === "AnatomicalBodyZoneMask") {
-      attachAusBossTheme(nodeType, buildBodyZonePanel, [385, 595]);
+      attachAusBossTheme(nodeType, buildBodyZonePanel, [385, 690]);
     } else if (nodeData.name === "PoseToSectionalPoints") {
-      attachAusBossTheme(nodeType, buildSectionalPointsPanel, [385, 625]);
+      attachAusBossTheme(nodeType, buildSectionalPointsPanel, [385, 685]);
     }
   },
 });
