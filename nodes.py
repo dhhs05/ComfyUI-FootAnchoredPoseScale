@@ -2118,6 +2118,23 @@ ZONE_ALIASES = {
     "all": ",".join(ALL_BODY_ZONES),
 }
 
+ZONE_ADJACENCY = {
+    "head": ("neck", "chest"),
+    "neck": ("head", "chest", "l_upper_arm", "r_upper_arm"),
+    "chest": ("neck", "abs", "l_upper_arm", "r_upper_arm", "head"),
+    "abs": ("chest", "l_thigh", "r_thigh", "l_forearm", "r_forearm"),
+    "l_upper_arm": ("chest", "neck", "l_forearm", "abs"),
+    "r_upper_arm": ("chest", "neck", "r_forearm", "abs"),
+    "l_forearm": ("l_upper_arm", "l_hand", "chest", "abs"),
+    "r_forearm": ("r_upper_arm", "r_hand", "chest", "abs"),
+    "l_hand": ("l_forearm", "l_thigh", "abs"),
+    "r_hand": ("r_forearm", "r_thigh", "abs"),
+    "l_thigh": ("abs", "r_thigh", "l_calf", "l_hand"),
+    "r_thigh": ("abs", "l_thigh", "r_calf", "r_hand"),
+    "l_calf": ("l_thigh", "r_calf"),
+    "r_calf": ("r_thigh", "l_calf"),
+}
+
 
 def _parse_zone_set(zone_str):
     out = set()
@@ -2139,7 +2156,8 @@ def _point_to_quad_signed_dist(X, Y, pts_poly):
     """Vectorized signed distance to a convex/simple 2D polygon: negative inside, positive outside."""
     poly = np.array(pts_poly, dtype=np.float32)
     n = len(poly)
-    min_d = np.full(X.shape, 1e9, dtype=np.float32)
+    grid_shape = np.broadcast_shapes(np.shape(X), np.shape(Y))
+    min_d = np.full(grid_shape, 1e9, dtype=np.float32)
     for i in range(n):
         ax, ay = float(poly[i, 0]), float(poly[i, 1])
         bx, by = float(poly[(i + 1) % n, 0]), float(poly[(i + 1) % n, 1])
@@ -2147,7 +2165,7 @@ def _point_to_quad_signed_dist(X, Y, pts_poly):
         min_d = np.minimum(min_d, d)
 
     # Vectorized ray-casting point-in-polygon check
-    inside = np.zeros(X.shape, dtype=bool)
+    inside = np.zeros(grid_shape, dtype=bool)
     j = n - 1
     for i in range(n):
         xi, yi = float(poly[i, 0]), float(poly[i, 1])
@@ -2285,7 +2303,7 @@ def _build_zone_primitives(jmap):
 
         chest_poly = [(ctr_x, ctr_y), (ctl_x, ctl_y), (ml_x, ml_y), (mr_x, mr_y)]
         abs_poly = [(mr_x, mr_y), (ml_x, ml_y), (bl_x, bl_y), (br_x, br_y)]
-        pad_torso = max(10.0, ref_scale * 0.14)
+        pad_torso = max(8.0, ref_scale * 0.08)
 
         chest_c = (0.25 * (ctr_x + ctl_x + ml_x + mr_x), 0.25 * (ctr_y + ctl_y + ml_y + mr_y))
         pec_r = (0.5 * (ctr_x + mr_x) * 0.55 + chest_c[0] * 0.45, 0.5 * (ctr_y + mr_y) * 0.55 + chest_c[1] * 0.45)
@@ -2315,38 +2333,68 @@ def _build_zone_primitives(jmap):
                     (0.5 * (sh[0] + el[0]), 0.5 * (sh[1] + el[1])),
                 ],
             }
-        if el and wr:
-            lv = max(12.0, math.hypot(wr[0] - el[0], wr[1] - el[1]))
+        # Occluded-wrist fallback (e.g. heavy arm guard / sleeve hiding wrist keypoint)
+        wr_eff = wr
+        hpts = jmap.get(hkey)
+        if el and wr_eff is None:
+            if hpts:
+                wr_eff = min(hpts, key=lambda p: (p[0] - el[0]) ** 2 + (p[1] - el[1]) ** 2)
+            elif sh:
+                lu_f = max(12.0, math.hypot(el[0] - sh[0], el[1] - sh[1]))
+                ux_f, uy_f = (el[0] - sh[0]) / lu_f, (el[1] - sh[1]) / lu_f
+                wr_eff = (el[0] + ux_f * lu_f * 0.85, el[1] + uy_f * lu_f * 0.85)
+
+        if el and wr_eff:
+            lv = max(12.0, math.hypot(wr_eff[0] - el[0], wr_eff[1] - el[1]))
             zones[f"{pref}_forearm"] = {
                 "kind": "seg",
                 "a": el,
-                "b": wr,
+                "b": wr_eff,
                 "r": max(13.0, lv * 0.25),
                 "pts": [
-                    (el[0] + 0.35 * (wr[0] - el[0]), el[1] + 0.35 * (wr[1] - el[1])),
-                    (el[0] + 0.68 * (wr[0] - el[0]), el[1] + 0.68 * (wr[1] - el[1])),
-                    (0.5 * (el[0] + wr[0]), 0.5 * (el[1] + wr[1])),
+                    (el[0] + 0.35 * (wr_eff[0] - el[0]), el[1] + 0.35 * (wr_eff[1] - el[1])),
+                    (el[0] + 0.68 * (wr_eff[0] - el[0]), el[1] + 0.68 * (wr_eff[1] - el[1])),
+                    (0.5 * (el[0] + wr_eff[0]), 0.5 * (el[1] + wr_eff[1])),
                 ],
             }
-            # Hand zone past wrist
-            hpts = jmap.get(hkey)
-            if hpts:
+            # Hand zone past wrist: use full 21-point convex hull when landmarks exist
+            # so splayed fingers/thumbs in front of torso are cleanly carved out!
+            if hpts and len(hpts) >= 2:
                 hc = (float(np.mean([p[0] for p in hpts])), float(np.mean([p[1] for p in hpts])))
-                far = max(hpts, key=lambda p: (p[0] - wr[0]) ** 2 + (p[1] - wr[1]) ** 2)
+                far = max(hpts, key=lambda p: (p[0] - wr_eff[0]) ** 2 + (p[1] - wr_eff[1]) ** 2)
+                hull_in = np.array([wr_eff] + list(hpts), dtype=np.float32).reshape(-1, 1, 2)
+                hull = cv2.convexHull(hull_in).reshape(-1, 2)
+                if len(hull) >= 3:
+                    zones[f"{pref}_hand"] = {
+                        "kind": "poly",
+                        "poly": [(float(p[0]), float(p[1])) for p in hull],
+                        "r": max(8.0, lv * 0.11),
+                        "pts": [hc, far],
+                    }
+                else:
+                    zones[f"{pref}_hand"] = {
+                        "kind": "seg",
+                        "a": wr_eff,
+                        "b": far,
+                        "r": max(14.0, lv * 0.24),
+                        "pts": [hc, far],
+                    }
+            elif hpts:
+                hc = hpts[0]
                 zones[f"{pref}_hand"] = {
                     "kind": "seg",
-                    "a": wr,
-                    "b": far,
+                    "a": wr_eff,
+                    "b": hc,
                     "r": max(14.0, lv * 0.24),
-                    "pts": [hc, far],
+                    "pts": [hc],
                 }
             else:
-                vx, vy = (wr[0] - el[0]) / lv, (wr[1] - el[1]) / lv
-                tip = (wr[0] + vx * lv * 0.42, wr[1] + vy * lv * 0.42)
-                mid_h = (wr[0] + vx * lv * 0.22, wr[1] + vy * lv * 0.22)
+                vx, vy = (wr_eff[0] - el[0]) / lv, (wr_eff[1] - el[1]) / lv
+                tip = (wr_eff[0] + vx * lv * 0.42, wr_eff[1] + vy * lv * 0.42)
+                mid_h = (wr_eff[0] + vx * lv * 0.22, wr_eff[1] + vy * lv * 0.22)
                 zones[f"{pref}_hand"] = {
                     "kind": "seg",
-                    "a": wr,
+                    "a": wr_eff,
                     "b": tip,
                     "r": max(14.0, lv * 0.24),
                     "pts": [mid_h],
@@ -2398,6 +2446,95 @@ def _zone_signed_distance(X, Y, zspec):
     ax, ay = zspec["a"]
     bx, by = zspec["b"]
     return (_point_to_segment_dist(X, Y, ax, ay, bx, by) - float(zspec["r"])).astype(np.float32)
+
+
+def _compute_adaptive_skin_prob(frame_rgb_u8, y0, y1, x0, x1, m_crop, X, Y, zones, jmap, skin_tolerance):
+    """Self-calibrating per-frame skin likelihood map in [0, 1] using CIE-LAB + YCrCb.
+    Anchors skin reference strictly on the actor's visible face/neck in the full frame
+    (works even when head is outside body_mask, and never samples torso clothing or arm
+    guards), falling back to highest-confidence YCrCb skin inside body_mask on headless crops.
+    """
+    fh, fw = frame_rgb_u8.shape[:2]
+    rgb_crop_u8 = frame_rgb_u8[y0:y1, x0:x1]
+    ch, cw = m_crop.shape
+    lab = cv2.cvtColor(rgb_crop_u8, cv2.COLOR_RGB2LAB).astype(np.float32)
+    ycrcb = cv2.cvtColor(rgb_crop_u8, cv2.COLOR_RGB2YCrCb).astype(np.float32)
+    L, A, B = lab[:, :, 0], lab[:, :, 1], lab[:, :, 2]
+    Cr, Cb = ycrcb[:, :, 1], ycrcb[:, :, 2]
+
+    def _ycc_prior(cr_arr, cb_arr):
+        cr_lo = np.clip((cr_arr - 120.0) / 14.0, 0.0, 1.0)
+        cr_hi = np.clip((192.0 - cr_arr) / 14.0, 0.0, 1.0)
+        cb_lo = np.clip((cb_arr - 66.0) / 14.0, 0.0, 1.0)
+        cb_hi = np.clip((142.0 - cb_arr) / 14.0, 0.0, 1.0)
+        return (cr_lo * cr_hi * cb_lo * cb_hi).astype(np.float32)
+
+    prior_ycc = _ycc_prior(Cr, Cb)
+    body_bin = m_crop > 0.35
+
+    # Primary skin anchor: sample face ROI directly from full frame (works even if head is excluded from body_mask!)
+    Ls, As, Bs = None, None, None
+    face_c, face_r = None, None
+    if "face_center" in jmap and "face_radius" in jmap:
+        face_c = jmap["face_center"]
+        face_r = float(jmap["face_radius"]) * 0.65
+    elif "head" in zones:
+        face_c = zones["head"]["c"]
+        face_r = float(zones["head"]["r"]) * 0.55
+
+    if face_c is not None and face_r is not None and face_r >= 6.0:
+        fx0 = max(0, int(math.floor(face_c[0] - face_r)))
+        fx1 = min(fw, int(math.ceil(face_c[0] + face_r)) + 1)
+        fy0 = max(0, int(math.floor(face_c[1] - face_r)))
+        fy1 = min(fh, int(math.ceil(face_c[1] + face_r)) + 1)
+        if fx1 > fx0 + 4 and fy1 > fy0 + 4:
+            f_rgb = frame_rgb_u8[fy0:fy1, fx0:fx1]
+            f_lab = cv2.cvtColor(f_rgb, cv2.COLOR_RGB2LAB).astype(np.float32)
+            f_ycc = cv2.cvtColor(f_rgb, cv2.COLOR_RGB2YCrCb).astype(np.float32)
+            f_pri = _ycc_prior(f_ycc[:, :, 1], f_ycc[:, :, 2])
+            fX = np.arange(fx0, fx1, dtype=np.float32)[None, :]
+            fY = np.arange(fy0, fy1, dtype=np.float32)[:, None]
+            f_ok = (np.hypot(fX - face_c[0], fY - face_c[1]) <= face_r) & (f_pri > 0.52)
+            if int(f_ok.sum()) >= 40:
+                Ls = f_lab[:, :, 0][f_ok]
+                As = f_lab[:, :, 1][f_ok]
+                Bs = f_lab[:, :, 2][f_ok]
+
+    if Ls is None:
+        anchor_mask = np.zeros((ch, cw), dtype=bool)
+        if "neck" in zones:
+            anchor_mask |= (_zone_signed_distance(X, Y, zones["neck"]) <= 0.0)
+        samples_mask = anchor_mask & body_bin & (prior_ycc > 0.50)
+        if int(samples_mask.sum()) < 40:
+            samples_mask = body_bin & (prior_ycc > 0.72)
+        if int(samples_mask.sum()) < 30:
+            sp = cv2.GaussianBlur(prior_ycc, (5, 5), 0.0)
+            return np.clip(sp, 0.0, 1.0).astype(np.float32)
+        Ls = L[samples_mask]
+        As = A[samples_mask]
+        Bs = B[samples_mask]
+    L_med, A_med, B_med = float(np.median(Ls)), float(np.median(As)), float(np.median(Bs))
+    # Floor MADs so uniform studio lighting doesn't over-tighten into brittle rejection
+    L_sig = max(24.0, float(np.median(np.abs(Ls - L_med))) * 2.2)
+    A_sig = max(5.5, float(np.median(np.abs(As - A_med))) * 1.8)
+    B_sig = max(6.5, float(np.median(np.abs(Bs - B_med))) * 1.8)
+
+    d_chroma = np.hypot((A - A_med) / A_sig, (B - B_med) / B_sig)
+    d_luma = np.abs(L - L_med) / L_sig
+    dist = np.hypot(d_chroma, 0.42 * d_luma)
+
+    tol = float(np.clip(skin_tolerance, 0.10, 1.00))
+    thresh = 1.05 + 2.65 * tol  # tol=0.50 -> 2.38 robust sigmas
+    p_lab = np.clip((thresh + 0.65 - dist) / 1.30, 0.0, 1.0)
+    skin_prob = (p_lab * (0.20 + 0.80 * prior_ycc)).astype(np.float32)
+
+    # Spatial cleanup: close tiny pore/hair speckles without bleeding across arm-guard edges
+    k_close = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))
+    skin_u8 = np.clip(skin_prob * 255.0, 0, 255).astype(np.uint8)
+    skin_u8 = cv2.morphologyEx(skin_u8, cv2.MORPH_CLOSE, k_close, iterations=1)
+    skin_u8 = cv2.medianBlur(skin_u8, 3)
+    skin_clean = cv2.GaussianBlur(skin_u8.astype(np.float32) / 255.0, (3, 3), 0.0)
+    return np.clip(skin_clean, 0.0, 1.0).astype(np.float32)
 
 
 def _resolve_target_person_per_frame(num_frames, kps_list, has_track_data, avail_ids, selection_mode, person_indices, mask_np, mw, mh):
@@ -2633,6 +2770,46 @@ class AnatomicalBodyZoneMask:
                         ),
                     },
                 ),
+                "occluding_limb_guard": (
+                    "BOOLEAN",
+                    {
+                        "default": True,
+                        "tooltip": (
+                            "Gives excluded foreground extremities (hands, forearms, "
+                            "head — plus excluded upper arms over torso) priority "
+                            "whenever they cross in front of chest/abs, and stops "
+                            "zone_expand_px from bleeding over excluded hands or arms."
+                        ),
+                    },
+                ),
+                "surface_filter": (
+                    ["all_pixels", "bare_skin_only", "clothing_gear_only"],
+                    {
+                        "default": "all_pixels",
+                        "tooltip": (
+                            "Choose whether selected zones keep all pixels inside "
+                            "body_mask (skin + clothing/arm guards), ONLY bare skin "
+                            "(auto-calibrated from the actor's live-lit face/neck "
+                            "to reject arm guards/garments), or ONLY clothing/gear "
+                            "(isolates arm guards, armor, or dhoti). Requires images wired."
+                        ),
+                    },
+                ),
+                "skin_tolerance": (
+                    "FLOAT",
+                    {
+                        "default": 0.50,
+                        "min": 0.10,
+                        "max": 1.00,
+                        "step": 0.05,
+                        "tooltip": (
+                            "Chroma/luma match tolerance when surface_filter is "
+                            "bare_skin_only or clothing_gear_only. Lower (0.25-0.40) "
+                            "strictly rejects warm leather/brass arm guards; higher "
+                            "(0.60-0.85) retains heavily shadowed skin or body paint."
+                        ),
+                    },
+                ),
             },
             "optional": {
                 "pose_track_data": (
@@ -2645,7 +2822,23 @@ class AnatomicalBodyZoneMask:
                 ),
                 "images": (
                     "IMAGE",
-                    {"tooltip": "Optional source video batch for the color-coded debug_overlay."},
+                    {
+                        "tooltip": (
+                            "Source video batch used for debug_overlay AND required "
+                            "when surface_filter is bare_skin_only or clothing_gear_only."
+                        )
+                    },
+                ),
+                "occluder_mask": (
+                    "MASK",
+                    {
+                        "tooltip": (
+                            "Optional external foreground occluder mask (e.g., another "
+                            "person's hand, weapon, or FrameMaskEditor exclude_mask). "
+                            "Subtracted cleanly from selected_mask after expansion and "
+                            "added to excluded_mask."
+                        )
+                    },
                 ),
             },
         }
@@ -2653,8 +2846,8 @@ class AnatomicalBodyZoneMask:
     RETURN_TYPES = ("MASK", "MASK", "MASK", "IMAGE")
     RETURN_NAMES = ("selected_mask", "excluded_mask", "joint_seam_band_mask", "debug_overlay")
     OUTPUT_TOOLTIPS = (
-        "Combined mask of all included anatomical zones (plus optional zone_expand_px and upper_arm_extra_px bicep headroom).",
-        "Holdout mask of all excluded body zones (exact complement of selected_mask in soft_partition mode).",
+        "Combined mask of all included anatomical zones (respecting occluding_limb_guard, surface_filter, zone_expand_px, upper_arm_extra_px, and occluder_mask).",
+        "Holdout mask of all excluded body zones, foreground occluding limbs, and filtered clothing/skin (exact complement of selected_mask in soft_partition mode).",
         "Smooth overlap band peaking at 1.0 along every joint seam between included and excluded zones.",
         "Color-coded diagnostic preview (teal = included zones, amber = excluded holdout, magenta = joint seam bands + smoothed skeleton).",
     )
@@ -2671,9 +2864,13 @@ class AnatomicalBodyZoneMask:
         zone_expand_px=0,
         upper_arm_extra_px=0,
         partition_mode="soft_partition",
+        occluding_limb_guard=True,
+        surface_filter="all_pixels",
+        skin_tolerance=0.50,
         pose_track_data=None,
         pose_keypoint=None,
         images=None,
+        occluder_mask=None,
     ):
         if pose_track_data is None and pose_keypoint is None:
             raise ValueError("Connect either 'pose_track_data' (from PoseTrackAssignIDs) or 'pose_keypoint' (from DWPreprocessor).")
@@ -2698,6 +2895,17 @@ class AnatomicalBodyZoneMask:
                 arr = arr[None, ...]
             img_np = np.clip(arr * 255.0, 0, 255).astype(np.uint8)
 
+        occ_ext_np = None
+        if occluder_mask is not None:
+            if occluder_mask.ndim == 2:
+                occluder_mask = occluder_mask.unsqueeze(0)
+            occ_ext_np = np.clip(occluder_mask.detach().cpu().numpy().astype(np.float32), 0.0, 1.0)
+
+        surf_mode = str(surface_filter or "all_pixels")
+        if surf_mode != "all_pixels" and img_np is None:
+            print(f"[AnatomicalBodyZoneMask] surface_filter='{surf_mode}' requires 'images' connected; falling back to all_pixels.")
+            surf_mode = "all_pixels"
+
         inc_set = _parse_zone_set(include_zones)
         per_frame_person = _resolve_target_person_per_frame(
             num_frames, kps_list, has_track_data, avail_ids, selection_mode, person_indices, mask_np, mw, mh
@@ -2708,6 +2916,12 @@ class AnatomicalBodyZoneMask:
 
         feather = float(max(0, int(joint_feather_px)))
         tau = max(1.0, feather / 3.2)
+        cap_px = max(16.0, feather * 0.9)
+        has_torso_inc = ("chest" in inc_set) or ("abs" in inc_set)
+        fg_limb_names = {"l_hand", "r_hand", "l_forearm", "r_forearm", "head"}
+        if has_torso_inc:
+            fg_limb_names |= {"l_upper_arm", "r_upper_arm"}
+
         k_expand = (
             cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * abs(int(zone_expand_px)) + 1, 2 * abs(int(zone_expand_px)) + 1))
             if int(zone_expand_px) != 0
@@ -2731,6 +2945,13 @@ class AnatomicalBodyZoneMask:
             exc_m = np.zeros((mh, mw), dtype=np.float32)
             seam_m = np.zeros((mh, mw), dtype=np.float32)
             bicep_only = np.zeros((mh, mw), dtype=np.float32)
+            fg_guard_full = np.zeros((mh, mw), dtype=np.float32)
+
+            frame_rgb_u8 = None
+            if img_np is not None:
+                frame_rgb_u8 = img_np[min(t, img_np.shape[0] - 1)]
+                if frame_rgb_u8.shape[1] != mw or frame_rgb_u8.shape[0] != mh:
+                    frame_rgb_u8 = cv2.resize(frame_rgb_u8, (mw, mh), interpolation=cv2.INTER_AREA)
 
             ys_nz, xs_nz = np.where(m2d > 1e-3)
             if len(ys_nz) > 0 and zones:
@@ -2744,19 +2965,48 @@ class AnatomicalBodyZoneMask:
                 sd_stack = np.stack([_zone_signed_distance(X, Y, zones[zn]) for zn in z_names], axis=0)  # (Z, ch, cw)
                 inc_mask_bool = np.array([zn in inc_set for zn in z_names], dtype=bool)
 
+                # Fair interior SDF capping: prevents giant torso quads (-120px deep) from
+                # drowning out thinner overlapping hands/forearms (-25px deep) in softmax!
+                sd_fair = np.where(sd_stack < 0.0, -cap_px * np.tanh(-sd_stack / cap_px), sd_stack)
+
                 if feather > 0.5:
-                    # Numerically stable softmax over -sd / tau
-                    logits = -sd_stack / tau
+                    logits = -sd_fair / tau
                     logits -= logits.max(axis=0, keepdims=True)
                     exps = np.exp(np.clip(logits, -40.0, 0.0))
                     probs = exps / np.maximum(exps.sum(axis=0, keepdims=True), 1e-8)
                 else:
-                    best_idx = np.argmin(sd_stack, axis=0)
-                    probs = np.zeros_like(sd_stack, dtype=np.float32)
+                    best_idx = np.argmin(sd_fair, axis=0)
+                    probs = np.zeros_like(sd_fair, dtype=np.float32)
                     for zi in range(len(z_names)):
                         probs[zi] = (best_idx == zi).astype(np.float32)
 
                 w_inc = probs[inc_mask_bool].sum(axis=0) if inc_mask_bool.any() else np.zeros_like(m_crop)
+                w_inc = np.clip(w_inc, 0.0, 1.0)
+
+                # Foreground Limb Occlusion Guard: excluded hands/forearms/head (and excluded
+                # upper arms over torso) carve cleanly out of included torso/chest masks!
+                if bool(occluding_limb_guard) and inc_mask_bool.any():
+                    exc_fg_bool = np.array(
+                        [(zn in fg_limb_names) and (zn not in inc_set) for zn in z_names],
+                        dtype=bool,
+                    )
+                    if exc_fg_bool.any():
+                        min_fg_sd = sd_stack[exc_fg_bool].min(axis=0)
+                        fg_fade = max(6.0, feather * 0.45)
+                        fg_occ = _smoothstep_falloff(min_fg_sd, 0.0, fg_fade).astype(np.float32)
+                        w_inc = w_inc * (1.0 - fg_occ)
+                        fg_guard_full[y0:y1, x0:x1] = fg_occ
+
+                # Adaptive Skin vs. Clothing / Arm-Guard Surface Filter (requires images)
+                if surf_mode != "all_pixels" and frame_rgb_u8 is not None and inc_mask_bool.any():
+                    skin_prob = _compute_adaptive_skin_prob(
+                        frame_rgb_u8, y0, y1, x0, x1, m_crop, X, Y, zones, smooth_maps[t], float(skin_tolerance)
+                    )
+                    if surf_mode == "bare_skin_only":
+                        w_inc = w_inc * skin_prob
+                    elif surf_mode == "clothing_gear_only":
+                        w_inc = w_inc * (1.0 - skin_prob)
+
                 w_inc = np.clip(w_inc, 0.0, 1.0)
                 w_exc = 1.0 - w_inc
 
@@ -2773,6 +3023,8 @@ class AnatomicalBodyZoneMask:
                     bicep_bool = np.array([zn in ("l_upper_arm", "r_upper_arm") and (zn in inc_set) for zn in z_names], dtype=bool)
                     if bicep_bool.any():
                         w_bi = np.clip(probs[bicep_bool].sum(axis=0), 0.0, 1.0)
+                        if bool(occluding_limb_guard):
+                            w_bi = w_bi * (1.0 - fg_guard_full[y0:y1, x0:x1])
                         bicep_only[y0:y1, x0:x1] = np.clip(m_crop * w_bi, 0.0, 1.0)
             elif len(ys_nz) > 0:
                 exc_m = m2d.copy()
@@ -2780,12 +3032,23 @@ class AnatomicalBodyZoneMask:
             if k_expand is not None:
                 if int(zone_expand_px) > 0:
                     sel_m = cv2.dilate(sel_m, k_expand, iterations=1)
+                    if bool(occluding_limb_guard):
+                        sel_m = sel_m * (1.0 - fg_guard_full)
                 else:
                     sel_m = cv2.erode(sel_m, k_expand, iterations=1)
 
             if k_bicep is not None and float(bicep_only.max()) > 1e-4:
                 bicep_dil = cv2.dilate(bicep_only, k_bicep, iterations=1)
+                if bool(occluding_limb_guard):
+                    bicep_dil = bicep_dil * (1.0 - fg_guard_full)
                 sel_m = np.maximum(sel_m, bicep_dil)
+
+            if occ_ext_np is not None:
+                occ_f = occ_ext_np[min(t, occ_ext_np.shape[0] - 1)]
+                if occ_f.shape != (mh, mw):
+                    occ_f = cv2.resize(occ_f, (mw, mh), interpolation=cv2.INTER_LINEAR)
+                sel_m = np.clip(sel_m - occ_f, 0.0, 1.0)
+                exc_m = np.clip(np.maximum(exc_m, m2d * occ_f), 0.0, 1.0)
 
             sel_m = np.clip(sel_m, 0.0, 1.0)
             out_sel.append(sel_m)
@@ -2793,11 +3056,8 @@ class AnatomicalBodyZoneMask:
             out_seam.append(seam_m)
 
             # Debug visualization
-            if img_np is not None:
-                base = img_np[min(t, img_np.shape[0] - 1)].copy()
-                if base.shape[1] != mw or base.shape[0] != mh:
-                    base = cv2.resize(base, (mw, mh), interpolation=cv2.INTER_AREA)
-                dbg = base.astype(np.float32) / 255.0
+            if frame_rgb_u8 is not None:
+                dbg = frame_rgb_u8.astype(np.float32) / 255.0
             else:
                 dbg = np.full((mh, mw, 3), (18 / 255.0, 24 / 255.0, 27 / 255.0), dtype=np.float32)
 
@@ -2963,6 +3223,20 @@ class PoseToSectionalPoints:
                         "tooltip": "Pixel padding added around the positive zones to form the optional SeC-4B bbox.",
                     },
                 ),
+                "auto_negative_mode": (
+                    ["adjacent_zones", "all_unselected", "manual_only"],
+                    {
+                        "default": "adjacent_zones",
+                        "tooltip": (
+                            "Automatically places red (-) negative holdout points on nearby "
+                            "unselected body parts (and nearby other people) so SeC-4B does "
+                            "not bleed into chest, torso, neck, or hands when isolating a limb. "
+                            "adjacent_zones (default): auto-repels immediate neighboring zones "
+                            "+ joint boundary creases. all_unselected: repels every unselected "
+                            "body zone. manual_only: uses only manually clicked red (-) zones."
+                        ),
+                    },
+                ),
             },
             "optional": {
                 "pose_track_data": (
@@ -3023,6 +3297,7 @@ class PoseToSectionalPoints:
         points_per_zone=2,
         min_clearance_px=24,
         bbox_pad_px=28,
+        auto_negative_mode="adjacent_zones",
         pose_track_data=None,
         pose_keypoint=None,
         images=None,
@@ -3058,13 +3333,63 @@ class PoseToSectionalPoints:
         num_frames = max(len(kps_list), img_np.shape[0] if img_np is not None else 0, 1)
 
         pos_set = _parse_zone_set(positive_zones)
-        neg_set = _parse_zone_set(negative_zones) - pos_set  # positive wins on accidental duplicate
+        manual_neg_set = _parse_zone_set(negative_zones) - pos_set  # positive wins on accidental duplicate
+        auto_mode = str(auto_negative_mode or "adjacent_zones")
+        auto_neg_set = set()
+        if pos_set:
+            if auto_mode == "adjacent_zones":
+                for zn in pos_set:
+                    for nb in ZONE_ADJACENCY.get(zn, ()):
+                        if nb not in pos_set:
+                            auto_neg_set.add(nb)
+            elif auto_mode == "all_unselected":
+                for zn in ALL_BODY_ZONES:
+                    if zn not in pos_set:
+                        auto_neg_set.add(zn)
+        neg_set = manual_neg_set | auto_neg_set
 
         per_frame_person = _resolve_target_person_per_frame(
             num_frames, kps_list, has_track_data, avail_ids, selection_mode, person_indices, mask_np, out_w, out_h
         )
         # Light smoothing (radius=1) purely for velocity/stability estimation; points use exact raw/lightly-smoothed coords
         smooth_maps, raw_maps = _smooth_full_body_tracks(num_frames, per_frame_person, kps_list, out_w, out_h, 1)
+
+        def _extra_boundary_negs(jm):
+            """Emit surgical negative repeller points right across active joint creases
+            (e.g. chest-side of shoulder when arm is positive and chest is negative) so
+            SeC-4B stops cleanly at the crease instead of bleeding onto torso/arms."""
+            if auto_mode == "manual_only" or not pos_set:
+                return []
+            extras = []
+            neck = jm.get(1)
+            rsh, rel, rwr = jm.get(2), jm.get(3), jm.get(4)
+            lsh, lel, lwr = jm.get(5), jm.get(6), jm.get(7)
+            rhip, lhip = jm.get(8), jm.get(11)
+
+            for pref, sh, el, wr, hip in (
+                ("r", rsh, rel, rwr, rhip),
+                ("l", lsh, lel, lwr, lhip),
+            ):
+                ua = f"{pref}_upper_arm"
+                fa = f"{pref}_forearm"
+                # Arm selected, chest NOT selected -> place 2 crease repellers on torso side of shoulder & underarm
+                if (ua in pos_set or fa in pos_set) and ("chest" not in pos_set) and sh and neck:
+                    extras.append((sh[0] + 0.42 * (neck[0] - sh[0]), sh[1] + 0.42 * (neck[1] - sh[1])))
+                    if hip:
+                        extras.append((
+                            sh[0] + 0.35 * (neck[0] - sh[0]) + 0.25 * (hip[0] - sh[0]),
+                            sh[1] + 0.35 * (neck[1] - sh[1]) + 0.25 * (hip[1] - sh[1]),
+                        ))
+                # Chest selected, upper arm NOT selected -> place repeller just outside shoulder on bicep
+                if ("chest" in pos_set) and (ua not in pos_set) and sh and el:
+                    extras.append((sh[0] + 0.28 * (el[0] - sh[0]), sh[1] + 0.28 * (el[1] - sh[1])))
+                # Forearm selected, upper arm NOT selected -> place repeller just above elbow on bicep
+                if (fa in pos_set) and (ua not in pos_set) and sh and el:
+                    extras.append((el[0] + 0.30 * (sh[0] - el[0]), el[1] + 0.30 * (sh[1] - el[1])))
+                # Upper arm selected, forearm NOT selected -> place repeller just below elbow on forearm
+                if (ua in pos_set) and (fa not in pos_set) and el and wr:
+                    extras.append((el[0] + 0.30 * (wr[0] - el[0]), el[1] + 0.30 * (wr[1] - el[1])))
+            return extras
 
         # Score every frame when auto_best_uncrossed is active
         def eval_frame(t):
@@ -3077,6 +3402,7 @@ class PoseToSectionalPoints:
             for zn in neg_set:
                 if zn in zones:
                     n_pts.extend(self._sample_zone_points(zones[zn], int(points_per_zone)))
+            n_pts.extend(_extra_boundary_negs(jm))
 
             if not p_pts:
                 return -1e6, p_pts, n_pts, zones
@@ -3118,6 +3444,31 @@ class PoseToSectionalPoints:
                 sc, pp, np_, zz = eval_frame(t)
                 if sc > best_score:
                     best_score, best_t, pos_raw, neg_raw, best_zones = sc, t, pp, np_, zz
+
+        # Multi-person safety: add negative repeller points on nearby other people in frame best_t
+        if auto_mode != "manual_only" and pos_raw and kps_list:
+            fdict_best = kps_list[min(best_t, len(kps_list) - 1)] or {}
+            fw_b = int(fdict_best.get("canvas_width") or out_w)
+            fh_b = int(fdict_best.get("canvas_height") or out_h)
+            target_p = per_frame_person[best_t]
+            target_tid = int(target_p.get("track_id", -999)) if (target_p and "track_id" in target_p) else None
+            pxs = [p[0] for p in pos_raw]
+            pys = [p[1] for p in pos_raw]
+            pcx, pcy = 0.5 * (min(pxs) + max(pxs)), 0.5 * (min(pys) + max(pys))
+            near_rad = max(120.0, 0.45 * float(min(out_w, out_h)))
+            for op in (fdict_best.get("people") or []):
+                if target_p is not None:
+                    if op is target_p:
+                        continue
+                    if target_tid is not None and int(op.get("track_id", -998)) == target_tid:
+                        continue
+                ojm = _extract_18_and_extremities(op, fw_b, fh_b, out_w, out_h)
+                ozones = _build_zone_primitives(ojm)
+                for ozn in ("chest", "head", "abs"):
+                    if ozn in ozones and ozones[ozn].get("pts"):
+                        ox, oy = ozones[ozn]["pts"][0]
+                        if math.hypot(ox - pcx, oy - pcy) <= near_rad:
+                            neg_raw.append((ox, oy))
 
         # Clamp strictly inside [1, out_w - 2] x [1, out_h - 2] for SeCVideoSegmentation.parse_points()
         def clamp_pt(p):
@@ -3188,7 +3539,8 @@ class PoseToSectionalPoints:
             cv2.circle(prev, pt_i, dot_r, (239, 68, 68), -1, cv2.LINE_AA)
             cv2.putText(prev, "-", (pt_i[0] - 4, pt_i[1] + 4), cv2.FONT_HERSHEY_SIMPLEX, 0.45, (255, 255, 255), 1, cv2.LINE_AA)
 
-        hud = f"Seed Frame {best_t}/{num_frames - 1}  |  +{len(pos_clean)} pos / -{len(neg_clean)} neg  |  Score {max(0.0, best_score):.2f}"
+        neg_tag = "auto" if (auto_mode != "manual_only" and auto_neg_set) else "manual"
+        hud = f"Seed Frame {best_t}/{num_frames - 1}  |  +{len(pos_clean)} pos / -{len(neg_clean)} neg ({neg_tag})  |  Score {max(0.0, best_score):.2f}"
         cv2.rectangle(prev, (8, 8), (min(out_w - 8, 8 + len(hud) * 10 + 18), 38), (12, 22, 26), -1)
         cv2.putText(prev, hud, (16, 28), cv2.FONT_HERSHEY_SIMPLEX, 0.56, (94, 234, 212), 1, cv2.LINE_AA)
 
