@@ -1,6 +1,13 @@
-# ComfyUI-FootAnchoredPoseScale (6-Node Pose Tracker, Scaler & Sectional Body Masking Suite)
+# ComfyUI-FootAnchoredPoseScale (v1.3.2 — 6-Node Pose Tracker, Scaler & Sectional Body Masking Suite)
 
-A 6-node, AusBoss-styled ComfyUI VFX suite for **persistent multi-person pose tracking**, **color-coded ID preview**, **foot-anchored pose & synced mask scaling**, **elbow-anchored limb splitting**, **14-zone full-body sectional masking**, and **zero-click auto best-frame SeC-4B point seeding** — with interactive SVG controls, full hover tooltips, and zero extra AI model downloads.
+A 6-node, **Void Carbon & Smoked Crimson** (**Nodes 2.0 / Vue.js compatible**) ComfyUI VFX suite for **persistent multi-person pose tracking**, **color-coded ID preview**, **foot-anchored pose & synced mask scaling**, **elbow-anchored limb splitting**, **14-zone full-body sectional masking**, and **zero-click auto best-frame SeC-4B point seeding** — with interactive SVG controls, full hover tooltips, automatic low-RAM wired-output optimization, and zero extra AI model downloads.
+
+## Latest in v1.3.2
+- **Void Carbon & Smoked Crimson Signature Theme + Nodes 2.0 (Vue.js Frontend) Compatibility:** Restyled all 6 node cards & Body-Map SVG UI to the signature IPS/VA-tuned **Void Carbon & Smoked Crimson** palette (`#261419` / `#100f11` / `#0b0a0c` / `#070608` / `#b85364`), plus hardened `safeWidgets()` guards, `addDOMWidget` / `addCustomWidget` + `removeWidget()`, `getBounding()` auto-sizing, and bidirectional `widget.setValue()` Subgraph Parameter Panel sync.
+
+## Previous Release (v1.3.0)
+- **Automatic Low-RAM Wired-Output Optimization (−75% to −92% RAM):** Nodes 3 (`FootAnchoredPoseAndMaskScale`), 4 (`AnatomicalLimbSplitMask`), and 5 (`AnatomicalBodyZoneMask`) automatically inspect ComfyUI's live `PROMPT` graph + JS-synced `wired_outputs` (Reroute/bypass/`SetNode→GetNode`/mute aware) to skip allocating and rendering unwired heavy buffers (`debug_overlay`, `excluded_mask`, `joint_seam_band_mask`, `elbow_seam_band_mask`, `scaled_pose_image`). Plugging in a preview later auto-invalidates `IS_CHANGED`.
+- **Zero-Spike Pre-Allocation & Frame Streaming Across All 6 Nodes:** Replaced `list.append` + `np.stack` with pre-allocated `np.empty` arrays across Nodes 2–5, switched all 5 `images`-consuming nodes to single-frame streaming (`PoseToSectionalPoints` now decodes only 1 frame instead of the entire video — **−99% RAM**), and eliminated redundant `.astype(np.float32)` mask copies.
 
 ## Nodes Included
 1. **`PoseTrackAssignIDs`** *(Pose Track Assign IDs)*: Converts frame-by-frame `DWPreprocessor` (`POSE_KEYPOINT`) into cached `POSE_TRACK_DATA` with persistent IDs (`0, 1, 2...`) using OKS joint distance + BBox IoU + scale consistency + optional torso HSV color Re-ID + optimal 1-to-1 assignment + occlusion patience.

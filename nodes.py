@@ -1,6 +1,7 @@
 import copy
 import json
 import math
+import re
 import cv2
 import numpy as np
 import torch
@@ -9,6 +10,63 @@ try:
     from scipy.optimize import linear_sum_assignment as _scipy_lsa
 except Exception:
     _scipy_lsa = None
+
+
+def _img_frame_u8(images, t: int, target_w: int = None, target_h: int = None):
+    """Extract a single frame [H, W, 3] uint8 from a ComfyUI IMAGE tensor without copying the whole clip."""
+    if images is None:
+        return None
+    if images.ndim == 3:
+        frame_t = images[:, :, :3]
+    else:
+        ti = max(0, min(int(t), int(images.shape[0]) - 1))
+        frame_t = images[ti, :, :, :3]
+    arr = frame_t.detach().cpu().numpy()
+    u8 = np.clip(arr * 255.0, 0.0, 255.0).astype(np.uint8)
+    if target_w is not None and target_h is not None and (u8.shape[1] != target_w or u8.shape[0] != target_h):
+        u8 = cv2.resize(u8, (int(target_w), int(target_h)), interpolation=cv2.INTER_AREA)
+    return u8
+
+
+def _resolve_active_output_slots(unique_id, prompt, wired_outputs: str, num_slots: int) -> set:
+    """Resolve active downstream output slot indices from ComfyUI's PROMPT graph or JS-synced wired_outputs."""
+    all_slots = set(range(num_slots))
+    if isinstance(prompt, dict) and len(prompt) > 0 and unique_id is not None:
+        uid_str = str(unique_id)
+        found = set()
+        for node_def in prompt.values():
+            if not isinstance(node_def, dict):
+                continue
+            ins = node_def.get("inputs")
+            if not isinstance(ins, dict):
+                continue
+            for val in ins.values():
+                if isinstance(val, (list, tuple)) and len(val) >= 2 and str(val[0]) == uid_str:
+                    try:
+                        slot = int(val[1])
+                    except (TypeError, ValueError):
+                        continue
+                    if 0 <= slot < num_slots:
+                        found.add(slot)
+        return found
+    s = str(wired_outputs or "").strip().lower()
+    if not s:
+        return all_slots
+    if s == "all":
+        return all_slots
+    if s == "none":
+        return set()
+    parsed = set()
+    for tok in re.split(r"[\s,;]+", s):
+        if not tok:
+            continue
+        try:
+            idx = int(tok)
+        except ValueError:
+            continue
+        if 0 <= idx < num_slots:
+            parsed.add(idx)
+    return parsed
 
 
 # Standard OpenPose COCO-18 limb connections (0-indexed) and RGB colors (matches controlnet_aux)
@@ -625,16 +683,13 @@ class PoseTrackAssignIDs:
     ):
         kps_list = copy.deepcopy(pose_keypoint) if isinstance(pose_keypoint, list) else [copy.deepcopy(pose_keypoint)]
         num_frames = len(kps_list)
-        img_np = None
-        if images is not None and use_color_reid:
-            arr = images.detach().cpu().numpy()
-            if arr.ndim == 3:
-                arr = arr[None, ...]
-            img_np = np.clip(arr * 255.0, 0, 255).astype(np.uint8)
+        use_img = (images is not None) and bool(use_color_reid)
+        img_h = int(images.shape[1] if images.ndim == 4 else images.shape[0]) if use_img else 512
+        img_w = int(images.shape[2] if images.ndim == 4 else images.shape[1]) if use_img else 512
 
         first_dict = kps_list[0] if kps_list else {}
-        canvas_w = int(first_dict.get("canvas_width") or (img_np.shape[2] if img_np is not None else 512))
-        canvas_h = int(first_dict.get("canvas_height") or (img_np.shape[1] if img_np is not None else 512))
+        canvas_w = int(first_dict.get("canvas_width") or img_w)
+        canvas_h = int(first_dict.get("canvas_height") or img_h)
 
         active_tracks = {}  # raw_id -> state dict
         all_tracks = {}     # raw_id -> metadata accumulators
@@ -646,9 +701,7 @@ class PoseTrackAssignIDs:
             w = int(fdict.get("canvas_width") or canvas_w)
             h = int(fdict.get("canvas_height") or canvas_h)
             people = fdict.get("people") or []
-            frame_rgb = img_np[min(t, img_np.shape[0] - 1)] if img_np is not None else None
-            if frame_rgb is not None and (frame_rgb.shape[1] != w or frame_rgb.shape[0] != h):
-                frame_rgb = cv2.resize(frame_rgb, (w, h), interpolation=cv2.INTER_AREA)
+            frame_rgb = _img_frame_u8(images, t, w, h) if use_img else None
 
             # Extract detection features
             dets = []
@@ -947,21 +1000,18 @@ class PoseTrackPreview:
         avail_ids = list(tracks.keys())
         hl_set = _parse_indices(highlight_indices, avail_ids) if highlight_indices.strip() else set()
 
-        img_np = None
-        if images is not None:
-            arr = images.detach().cpu().numpy()
-            if arr.ndim == 3:
-                arr = arr[None, ...]
-            img_np = np.clip(arr * 255.0, 0, 255).astype(np.uint8)
+        if not frames:
+            return (torch.zeros((1, 512, 512, 3), dtype=torch.float32), _format_track_summary(pose_track_data))
 
-        out_frames = []
+        w0 = int((frames[0] or {}).get("canvas_width") or pose_track_data.get("canvas_width", 512))
+        h0 = int((frames[0] or {}).get("canvas_height") or pose_track_data.get("canvas_height", 512))
+        out_arr = np.empty((len(frames), h0, w0, 3), dtype=np.float32)
+
         for t, fdict in enumerate(frames):
-            w = int(fdict.get("canvas_width") or pose_track_data.get("canvas_width", 512))
-            h = int(fdict.get("canvas_height") or pose_track_data.get("canvas_height", 512))
-            if img_np is not None:
-                base = img_np[min(t, img_np.shape[0] - 1)].copy()
-                if base.shape[1] != w or base.shape[0] != h:
-                    base = cv2.resize(base, (w, h), interpolation=cv2.INTER_AREA)
+            w = int((fdict or {}).get("canvas_width") or pose_track_data.get("canvas_width", w0))
+            h = int((fdict or {}).get("canvas_height") or pose_track_data.get("canvas_height", h0))
+            if images is not None:
+                base = _img_frame_u8(images, t, w, h)
             else:
                 base = np.full((h, w, 3), (18, 24, 27), dtype=np.uint8)
 
@@ -1012,11 +1062,11 @@ class PoseTrackPreview:
                     )
 
             blended = cv2.addWeighted(overlay, float(opacity), base, 1.0 - float(opacity), 0.0)
-            out_frames.append(blended.astype(np.float32) / 255.0)
+            if blended.shape[1] != w0 or blended.shape[0] != h0:
+                blended = cv2.resize(blended, (w0, h0), interpolation=cv2.INTER_AREA)
+            out_arr[t] = blended.astype(np.float32) / 255.0
 
-        if not out_frames:
-            out_frames.append(np.zeros((512, 512, 3), dtype=np.float32))
-        return (torch.from_numpy(np.stack(out_frames, axis=0)), _format_track_summary(pose_track_data))
+        return (torch.from_numpy(out_arr), _format_track_summary(pose_track_data))
 
 
 # ---------------------------------------------------------------------------
@@ -1263,8 +1313,23 @@ class FootAnchoredPoseAndMaskScale:
                         )
                     },
                 ),
+                "wired_outputs": (
+                    "STRING",
+                    {
+                        "default": "",
+                        "tooltip": "Internal auto-synced active output slots used to skip rendering unwired heavy video outputs.",
+                    },
+                ),
+            },
+            "hidden": {
+                "unique_id": "UNIQUE_ID",
+                "prompt": "PROMPT",
             },
         }
+
+    @classmethod
+    def IS_CHANGED(cls, wired_outputs="", **kwargs):
+        return str(wired_outputs or "")
 
     RETURN_TYPES = ("IMAGE", "POSE_KEYPOINT", "MASK")
     RETURN_NAMES = ("scaled_pose_image", "scaled_pose_keypoint", "scaled_regen_mask")
@@ -1293,9 +1358,17 @@ class FootAnchoredPoseAndMaskScale:
         pose_keypoint=None,
         target_mask=None,
         occluder_mask=None,
+        wired_outputs="",
+        unique_id=None,
+        prompt=None,
     ):
         if pose_track_data is None and pose_keypoint is None:
             raise ValueError("Connect either 'pose_track_data' (from PoseTrackAssignIDs) or 'pose_keypoint' (from DWPreprocessor).")
+
+        active_slots = _resolve_active_output_slots(unique_id, prompt, wired_outputs, 3)
+        need_pose_img = 0 in active_slots
+        need_kps = 1 in active_slots
+        need_mask = 2 in active_slots
 
         has_track_data = pose_track_data is not None
         if has_track_data:
@@ -1309,13 +1382,13 @@ class FootAnchoredPoseAndMaskScale:
         if target_mask is not None:
             if target_mask.ndim == 2:
                 target_mask = target_mask.unsqueeze(0)
-            mask_np = target_mask.detach().cpu().numpy().astype(np.float32)
+            mask_np = target_mask.detach().cpu().numpy().astype(np.float32, copy=False)
 
         occ_np = None
-        if occluder_mask is not None:
+        if occluder_mask is not None and need_mask:
             if occluder_mask.ndim == 2:
                 occluder_mask = occluder_mask.unsqueeze(0)
-            occ_np = occluder_mask.detach().cpu().numpy().astype(np.float32)
+            occ_np = occluder_mask.detach().cpu().numpy().astype(np.float32, copy=False)
 
         num_frames = max(len(kps_list), mask_np.shape[0] if mask_np is not None else 0, 1)
         first_f = kps_list[0] if kps_list else {}
@@ -1391,13 +1464,14 @@ class FootAnchoredPoseAndMaskScale:
 
         smooth_primary = _smooth_anchors(raw_primary_anchors, temporal_smooth_radius)
 
-        # Pass 2: Scale target person(s), render OpenPose RGB, and warp synced mask
-        out_pose_frames = []
+        # Pass 2: Scale target person(s), pre-allocate ONLY wired outputs (zero list+np.stack 2x RAM spike!)
         out_kps = []
-        out_masks = []
+        out_w0, out_h0 = (mw, mh) if mask_np is not None else dims[0]
+        pose_arr = np.empty((num_frames, out_h0, out_w0, 3), dtype=np.float32) if need_pose_img else None
+        mask_arr = np.empty((num_frames, mh, mw), dtype=np.float32) if need_mask else None
         kernel = (
             cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * mask_dilate_px + 1, 2 * mask_dilate_px + 1))
-            if mask_dilate_px > 0
+            if (need_mask and mask_dilate_px > 0)
             else None
         )
 
@@ -1405,96 +1479,96 @@ class FootAnchoredPoseAndMaskScale:
         effective_scale = 1.0 if float(scale_factor) <= 1e-5 else float(scale_factor)
 
         for t in range(num_frames):
-            fdict = copy.deepcopy(kps_list[min(t, len(kps_list) - 1)] or {"canvas_width": mw, "canvas_height": mh, "people": []})
             w, h = dims[t]
-            people = fdict.get("people") or []
-            target_slots = set(per_frame_target_slots[t])
             xf_p, yf_p = smooth_primary[t]
             m2d = mask_np[min(t, mask_np.shape[0] - 1)] if mask_np is not None else None
-
-            kept_people = []
-            for idx, person in enumerate(people):
-                if idx in target_slots:
-                    if abs(effective_scale - 1.0) >= 1e-5:
-                        xf, yf = (xf_p, yf_p) if idx == per_frame_target_slots[t][0] else _compute_anchor(person, m2d, w, h, anchor_mode)
-                        for key in ("pose_keypoints_2d", "face_keypoints_2d", "hand_left_keypoints_2d", "hand_right_keypoints_2d"):
-                            if key in person and person[key]:
-                                person[key] = _scale_keypoint_list(person[key], xf, yf, effective_scale, w, h)
-                    kept_people.append(person)
-                elif other_people == "keep_unscaled":
-                    kept_people.append(person)
-
-            # Vector-remap to target_mask dimensions (mw, mh) when a mask is connected
-            # so scaled_pose_image matches MVEx_SubjectCrop's exact (H, W) with crisp lines
             out_w, out_h = (mw, mh) if mask_np is not None else (w, h)
-            render_people = [_remap_person_canvas(p, w, h, out_w, out_h) for p in kept_people]
 
-            # Strip helper keys on POSE_KEYPOINT output for strict downstream compatibility
-            clean_people = []
-            for p in render_people:
-                clean_p = {k: v for k, v in p.items() if k not in ("track_id", "bbox")}
-                clean_people.append(clean_p)
-            out_kps.append({"canvas_width": out_w, "canvas_height": out_h, "people": clean_people})
+            if need_pose_img or need_kps:
+                fdict = copy.deepcopy(kps_list[min(t, len(kps_list) - 1)] or {"canvas_width": mw, "canvas_height": mh, "people": []})
+                people = fdict.get("people") or []
+                target_slots = set(per_frame_target_slots[t])
 
-            rgb = _render_openpose_frame(render_people, out_w, out_h, draw_body=draw_body, draw_hand=draw_hand, draw_face=draw_face)
-            out_pose_frames.append(rgb.astype(np.float32) / 255.0)
+                kept_people = []
+                for idx, person in enumerate(people):
+                    if idx in target_slots:
+                        if abs(effective_scale - 1.0) >= 1e-5:
+                            xf, yf = (xf_p, yf_p) if idx == per_frame_target_slots[t][0] else _compute_anchor(person, m2d, w, h, anchor_mode)
+                            for key in ("pose_keypoints_2d", "face_keypoints_2d", "hand_left_keypoints_2d", "hand_right_keypoints_2d"):
+                                if key in person and person[key]:
+                                    person[key] = _scale_keypoint_list(person[key], xf, yf, effective_scale, w, h)
+                        kept_people.append(person)
+                    elif other_people == "keep_unscaled":
+                        kept_people.append(person)
+
+                # Vector-remap to target_mask dimensions (mw, mh) when a mask is connected
+                # so scaled_pose_image matches MVEx_SubjectCrop's exact (H, W) with crisp lines
+                render_people = [_remap_person_canvas(p, w, h, out_w, out_h) for p in kept_people]
+
+                if need_kps:
+                    clean_people = [{k: v for k, v in p.items() if k not in ("track_id", "bbox")} for p in render_people]
+                    out_kps.append({"canvas_width": out_w, "canvas_height": out_h, "people": clean_people})
+
+                if pose_arr is not None:
+                    rgb = _render_openpose_frame(render_people, out_w, out_h, draw_body=draw_body, draw_hand=draw_hand, draw_face=draw_face)
+                    if rgb.shape[1] != out_w0 or rgb.shape[0] != out_h0:
+                        rgb = cv2.resize(rgb, (out_w0, out_h0), interpolation=cv2.INTER_AREA)
+                    pose_arr[t] = rgb.astype(np.float32) / 255.0
 
             # Positioned affine mask warp (replaces input mask cleanly by default)
-            if m2d is not None:
-                m_center = _mask_centroid(m2d)
-                _, m_bot = _mask_bbox_and_bottom(m2d)
+            if mask_arr is not None:
+                if m2d is not None:
+                    m_center = _mask_centroid(m2d)
+                    _, m_bot = _mask_bbox_and_bottom(m2d)
 
-                if m_center is None:
-                    # Empty mask frame stays cleanly empty
-                    out_masks.append(np.zeros((mh, mw), dtype=np.float32))
-                else:
-                    if mask_anchor == "mask_center":
-                        xf_m, yf_m = m_center
-                    elif mask_anchor == "mask_bottom":
-                        xf_m, yf_m = m_bot if m_bot is not None else m_center
+                    if m_center is None:
+                        mask_arr[t] = 0.0
                     else:
-                        # pose_anchor: follow the selected skeleton's scaled pivot
-                        # (fallback to mask_bottom if no target person on this frame)
-                        if per_frame_target_slots[t]:
-                            xf_m = xf_p * (mw / max(1.0, float(w)))
-                            yf_m = yf_p * (mh / max(1.0, float(h)))
-                        else:
+                        if mask_anchor == "mask_center":
+                            xf_m, yf_m = m_center
+                        elif mask_anchor == "mask_bottom":
                             xf_m, yf_m = m_bot if m_bot is not None else m_center
+                        else:
+                            if per_frame_target_slots[t]:
+                                xf_m = xf_p * (mw / max(1.0, float(w)))
+                                yf_m = yf_p * (mh / max(1.0, float(h)))
+                            else:
+                                xf_m, yf_m = m_bot if m_bot is not None else m_center
 
-                    if abs(effective_scale - 1.0) < 1e-5:
-                        m_scaled = m2d.copy()
-                    else:
-                        mat = np.array(
-                            [
-                                [effective_scale, 0.0, (1.0 - effective_scale) * xf_m],
-                                [0.0, effective_scale, (1.0 - effective_scale) * yf_m],
-                            ],
-                            dtype=np.float32,
-                        )
-                        m_scaled = cv2.warpAffine(
-                            m2d,
-                            mat,
-                            (mw, mh),
-                            flags=cv2.INTER_LINEAR,
-                            borderMode=cv2.BORDER_CONSTANT,
-                            borderValue=0.0,
-                        )
-                        m_scaled = np.clip(m_scaled, 0.0, 1.0)
+                        if abs(effective_scale - 1.0) < 1e-5:
+                            m_scaled = m2d.copy()
+                        else:
+                            mat = np.array(
+                                [
+                                    [effective_scale, 0.0, (1.0 - effective_scale) * xf_m],
+                                    [0.0, effective_scale, (1.0 - effective_scale) * yf_m],
+                                ],
+                                dtype=np.float32,
+                            )
+                            m_scaled = cv2.warpAffine(
+                                m2d,
+                                mat,
+                                (mw, mh),
+                                flags=cv2.INTER_LINEAR,
+                                borderMode=cv2.BORDER_CONSTANT,
+                                borderValue=0.0,
+                            )
+                            m_scaled = np.clip(m_scaled, 0.0, 1.0)
 
-                    m_out = np.maximum(m2d, m_scaled) if mask_mode == "union_regen" else m_scaled
-                    if kernel is not None:
-                        m_out = cv2.dilate(m_out, kernel, iterations=1)
-                    if occ_np is not None:
-                        occ = occ_np[min(t, occ_np.shape[0] - 1)]
-                        if occ.shape != (mh, mw):
-                            occ = cv2.resize(occ, (mw, mh), interpolation=cv2.INTER_LINEAR)
-                        m_out = np.clip(m_out - occ, 0.0, 1.0)
-                    out_masks.append(m_out)
-            else:
-                out_masks.append(np.zeros((mh, mw), dtype=np.float32))
+                        m_out = np.maximum(m2d, m_scaled) if mask_mode == "union_regen" else m_scaled
+                        if kernel is not None:
+                            m_out = cv2.dilate(m_out, kernel, iterations=1)
+                        if occ_np is not None:
+                            occ = occ_np[min(t, occ_np.shape[0] - 1)]
+                            if occ.shape != (mh, mw):
+                                occ = cv2.resize(occ, (mw, mh), interpolation=cv2.INTER_LINEAR)
+                            m_out = np.clip(m_out - occ, 0.0, 1.0)
+                        mask_arr[t] = m_out
+                else:
+                    mask_arr[t] = 0.0
 
-        pose_tensor = torch.from_numpy(np.stack(out_pose_frames, axis=0))
-        mask_tensor = torch.from_numpy(np.stack(out_masks, axis=0))
+        pose_tensor = torch.from_numpy(pose_arr) if pose_arr is not None else torch.zeros((1, 1, 1, 3), dtype=torch.float32)
+        mask_tensor = torch.from_numpy(mask_arr) if mask_arr is not None else torch.zeros((1, 1, 1), dtype=torch.float32)
         return (pose_tensor, out_kps, mask_tensor)
 
 
@@ -1784,8 +1858,23 @@ class AnatomicalLimbSplitMask:
                         )
                     },
                 ),
+                "wired_outputs": (
+                    "STRING",
+                    {
+                        "default": "",
+                        "tooltip": "Internal auto-synced active output slots used to skip rendering unwired heavy video outputs.",
+                    },
+                ),
+            },
+            "hidden": {
+                "unique_id": "UNIQUE_ID",
+                "prompt": "PROMPT",
             },
         }
+
+    @classmethod
+    def IS_CHANGED(cls, wired_outputs="", **kwargs):
+        return str(wired_outputs or "")
 
     RETURN_TYPES = ("MASK", "MASK", "MASK", "IMAGE")
     RETURN_NAMES = ("upper_arm_mask", "forearm_mask", "elbow_seam_band_mask", "debug_overlay")
@@ -1812,13 +1901,22 @@ class AnatomicalLimbSplitMask:
         pose_track_data=None,
         pose_keypoint=None,
         images=None,
+        wired_outputs="",
+        unique_id=None,
+        prompt=None,
     ):
         if pose_track_data is None and pose_keypoint is None:
             raise ValueError("Connect either 'pose_track_data' (from PoseTrackAssignIDs) or 'pose_keypoint' (from DWPreprocessor).")
 
+        active_slots = _resolve_active_output_slots(unique_id, prompt, wired_outputs, 4)
+        need_upper = 0 in active_slots
+        need_fore = 1 in active_slots
+        need_seam = 2 in active_slots
+        need_debug = 3 in active_slots
+
         if arm_or_body_mask.ndim == 2:
             arm_or_body_mask = arm_or_body_mask.unsqueeze(0)
-        mask_np = np.clip(arm_or_body_mask.detach().cpu().numpy().astype(np.float32), 0.0, 1.0)
+        mask_np = arm_or_body_mask.detach().cpu().numpy().astype(np.float32, copy=False)
         num_frames, mh, mw = mask_np.shape
 
         has_track_data = pose_track_data is not None
@@ -1828,13 +1926,6 @@ class AnatomicalLimbSplitMask:
         else:
             kps_list = copy.deepcopy(pose_keypoint) if isinstance(pose_keypoint, list) else [copy.deepcopy(pose_keypoint)]
             avail_ids = []
-
-        img_np = None
-        if images is not None:
-            arr = images.detach().cpu().numpy()
-            if arr.ndim == 3:
-                arr = arr[None, ...]
-            img_np = np.clip(arr * 255.0, 0, 255).astype(np.uint8)
 
         # 1. Resolve target person per frame (identical robust matching to FootAnchoredPoseAndMaskScale)
         per_frame_person = [None] * num_frames
@@ -1906,19 +1997,22 @@ class AnatomicalLimbSplitMask:
                 _smooth_joint_track(raw_H, int(temporal_smooth_radius)),
             )
 
-        # 3. Per-frame angle-bisector crease split with capsule gating & axial cosine feather
-        out_upper = []
-        out_fore = []
-        out_seam = []
-        out_debug = []
+        # 3. Per-frame angle-bisector crease split — pre-allocate ONLY wired outputs (zero 2x RAM spike!)
+        upper_arr = np.empty((num_frames, mh, mw), dtype=np.float32) if need_upper else None
+        fore_arr = np.empty((num_frames, mh, mw), dtype=np.float32) if need_fore else None
+        seam_arr = np.empty((num_frames, mh, mw), dtype=np.float32) if need_seam else None
+        debug_arr = np.empty((num_frames, mh, mw, 3), dtype=np.float32) if need_debug else None
 
         feather = float(max(0, int(elbow_feather_px)))
         half_f = feather * 0.5
         shift = float(crease_shift_px)
         rad_scale = float(limb_radius_scale)
+        teal = np.array([0.18, 0.83, 0.75], dtype=np.float32)
+        amber = np.array([0.98, 0.57, 0.24], dtype=np.float32)
+        magenta = np.array([0.91, 0.47, 0.98], dtype=np.float32)
 
         for t in range(num_frames):
-            m2d = mask_np[t]
+            m2d = np.clip(mask_np[t], 0.0, 1.0)
             w_fore_all = np.zeros((mh, mw), dtype=np.float32)
             w_upper_all = np.zeros((mh, mw), dtype=np.float32)
             w_seam_all = np.zeros((mh, mw), dtype=np.float32)
@@ -2024,59 +2118,58 @@ class AnatomicalLimbSplitMask:
                 upper_m = np.clip(m2d * (1.0 - w_fore_all), 0.0, 1.0)
 
             seam_m = np.clip(m2d * w_seam_all, 0.0, 1.0)
-            out_upper.append(upper_m)
-            out_fore.append(fore_m)
-            out_seam.append(seam_m)
+            if upper_arr is not None:
+                upper_arr[t] = upper_m
+            if fore_arr is not None:
+                fore_arr[t] = fore_m
+            if seam_arr is not None:
+                seam_arr[t] = seam_m
 
-            # Build high-contrast diagnostic debug_overlay
-            if img_np is not None:
-                base = img_np[min(t, img_np.shape[0] - 1)].copy()
-                if base.shape[1] != mw or base.shape[0] != mh:
-                    base = cv2.resize(base, (mw, mh), interpolation=cv2.INTER_AREA)
-                dbg = base.astype(np.float32) / 255.0
-            else:
-                dbg = np.full((mh, mw, 3), (18 / 255.0, 24 / 255.0, 27 / 255.0), dtype=np.float32)
+            # Build diagnostic debug_overlay ONLY when Slot 3 is wired downstream
+            if debug_arr is not None:
+                if images is not None:
+                    base = _img_frame_u8(images, t, mw, mh)
+                    dbg = base.astype(np.float32) / 255.0
+                else:
+                    dbg = np.full((mh, mw, 3), (18 / 255.0, 24 / 255.0, 27 / 255.0), dtype=np.float32)
 
-            teal = np.array([0.18, 0.83, 0.75], dtype=np.float32)
-            amber = np.array([0.98, 0.57, 0.24], dtype=np.float32)
-            magenta = np.array([0.91, 0.47, 0.98], dtype=np.float32)
+                a_u = (upper_m * 0.42)[:, :, None]
+                dbg = dbg * (1.0 - a_u) + teal[None, None, :] * a_u
+                a_f = (fore_m * 0.50)[:, :, None]
+                dbg = dbg * (1.0 - a_f) + amber[None, None, :] * a_f
+                a_s = (seam_m * 0.65)[:, :, None]
+                dbg = dbg * (1.0 - a_s) + magenta[None, None, :] * a_s
 
-            a_u = (upper_m * 0.42)[:, :, None]
-            dbg = dbg * (1.0 - a_u) + teal[None, None, :] * a_u
-            a_f = (fore_m * 0.50)[:, :, None]
-            dbg = dbg * (1.0 - a_f) + amber[None, None, :] * a_f
-            a_s = (seam_m * 0.65)[:, :, None]
-            dbg = dbg * (1.0 - a_s) + magenta[None, None, :] * a_s
+                dbg_u8 = np.clip(dbg * 255.0, 0, 255).astype(np.uint8)
+                line_t = max(2, int(round(min(mw, mh) / 360.0)))
+                for sk, S, E, W, Wext, (nx, ny), r_arm in debug_arms:
+                    pS = (int(round(S[0])), int(round(S[1])))
+                    pE = (int(round(E[0])), int(round(E[1])))
+                    pW = (int(round(W[0])), int(round(W[1])))
+                    tx, ty = -ny, nx
+                    cx = E[0] + nx * shift
+                    cy = E[1] + ny * shift
+                    c1 = (int(round(cx - tx * r_arm * 0.85)), int(round(cy - ty * r_arm * 0.85)))
+                    c2 = (int(round(cx + tx * r_arm * 0.85)), int(round(cy + ty * r_arm * 0.85)))
+                    cv2.line(dbg_u8, pS, pE, (94, 234, 212), line_t, cv2.LINE_AA)
+                    cv2.line(dbg_u8, pE, pW, (251, 146, 60), line_t, cv2.LINE_AA)
+                    cv2.line(dbg_u8, c1, c2, (245, 130, 255), max(2, line_t), cv2.LINE_AA)
+                    cv2.circle(dbg_u8, pS, line_t + 3, (94, 234, 212), -1, cv2.LINE_AA)
+                    cv2.circle(dbg_u8, pE, line_t + 4, (255, 255, 255), -1, cv2.LINE_AA)
+                    cv2.circle(dbg_u8, pE, line_t + 2, (232, 121, 249), -1, cv2.LINE_AA)
+                    cv2.circle(dbg_u8, pW, line_t + 3, (251, 146, 60), -1, cv2.LINE_AA)
+                    tag = "R-E" if sk == "right" else "L-E"
+                    cv2.putText(dbg_u8, tag, (pE[0] + 7, pE[1] - 7), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (255, 255, 255), 1, cv2.LINE_AA)
 
-            dbg_u8 = np.clip(dbg * 255.0, 0, 255).astype(np.uint8)
-            line_t = max(2, int(round(min(mw, mh) / 360.0)))
-            for sk, S, E, W, Wext, (nx, ny), r_arm in debug_arms:
-                pS = (int(round(S[0])), int(round(S[1])))
-                pE = (int(round(E[0])), int(round(E[1])))
-                pW = (int(round(W[0])), int(round(W[1])))
-                # Crease tangent perpendicular to normal (nx, ny), shifted by crease_shift_px
-                tx, ty = -ny, nx
-                cx = E[0] + nx * shift
-                cy = E[1] + ny * shift
-                c1 = (int(round(cx - tx * r_arm * 0.85)), int(round(cy - ty * r_arm * 0.85)))
-                c2 = (int(round(cx + tx * r_arm * 0.85)), int(round(cy + ty * r_arm * 0.85)))
-                cv2.line(dbg_u8, pS, pE, (94, 234, 212), line_t, cv2.LINE_AA)
-                cv2.line(dbg_u8, pE, pW, (251, 146, 60), line_t, cv2.LINE_AA)
-                cv2.line(dbg_u8, c1, c2, (245, 130, 255), max(2, line_t), cv2.LINE_AA)
-                cv2.circle(dbg_u8, pS, line_t + 3, (94, 234, 212), -1, cv2.LINE_AA)
-                cv2.circle(dbg_u8, pE, line_t + 4, (255, 255, 255), -1, cv2.LINE_AA)
-                cv2.circle(dbg_u8, pE, line_t + 2, (232, 121, 249), -1, cv2.LINE_AA)
-                cv2.circle(dbg_u8, pW, line_t + 3, (251, 146, 60), -1, cv2.LINE_AA)
-                tag = "R-E" if sk == "right" else "L-E"
-                cv2.putText(dbg_u8, tag, (pE[0] + 7, pE[1] - 7), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (255, 255, 255), 1, cv2.LINE_AA)
+                debug_arr[t] = dbg_u8.astype(np.float32) / 255.0
 
-            out_debug.append(dbg_u8.astype(np.float32) / 255.0)
-
+        stub_m = torch.zeros((1, 1, 1), dtype=torch.float32)
+        stub_i = torch.zeros((1, 1, 1, 3), dtype=torch.float32)
         return (
-            torch.from_numpy(np.stack(out_upper, axis=0)),
-            torch.from_numpy(np.stack(out_fore, axis=0)),
-            torch.from_numpy(np.stack(out_seam, axis=0)),
-            torch.from_numpy(np.stack(out_debug, axis=0)),
+            torch.from_numpy(upper_arr) if upper_arr is not None else stub_m,
+            torch.from_numpy(fore_arr) if fore_arr is not None else stub_m,
+            torch.from_numpy(seam_arr) if seam_arr is not None else stub_m,
+            torch.from_numpy(debug_arr) if debug_arr is not None else stub_i,
         )
 
 
@@ -2840,8 +2933,23 @@ class AnatomicalBodyZoneMask:
                         )
                     },
                 ),
+                "wired_outputs": (
+                    "STRING",
+                    {
+                        "default": "",
+                        "tooltip": "Internal auto-synced active output slots used to skip rendering unwired heavy video outputs.",
+                    },
+                ),
+            },
+            "hidden": {
+                "unique_id": "UNIQUE_ID",
+                "prompt": "PROMPT",
             },
         }
+
+    @classmethod
+    def IS_CHANGED(cls, wired_outputs="", **kwargs):
+        return str(wired_outputs or "")
 
     RETURN_TYPES = ("MASK", "MASK", "MASK", "IMAGE")
     RETURN_NAMES = ("selected_mask", "excluded_mask", "joint_seam_band_mask", "debug_overlay")
@@ -2871,13 +2979,22 @@ class AnatomicalBodyZoneMask:
         pose_keypoint=None,
         images=None,
         occluder_mask=None,
+        wired_outputs="",
+        unique_id=None,
+        prompt=None,
     ):
         if pose_track_data is None and pose_keypoint is None:
             raise ValueError("Connect either 'pose_track_data' (from PoseTrackAssignIDs) or 'pose_keypoint' (from DWPreprocessor).")
 
+        active_slots = _resolve_active_output_slots(unique_id, prompt, wired_outputs, 4)
+        need_sel = 0 in active_slots
+        need_exc = 1 in active_slots
+        need_seam = 2 in active_slots
+        need_dbg = 3 in active_slots
+
         if body_mask.ndim == 2:
             body_mask = body_mask.unsqueeze(0)
-        mask_np = np.clip(body_mask.detach().cpu().numpy().astype(np.float32), 0.0, 1.0)
+        mask_np = body_mask.detach().cpu().numpy().astype(np.float32, copy=False)
         num_frames, mh, mw = mask_np.shape
 
         has_track_data = pose_track_data is not None
@@ -2888,23 +3005,17 @@ class AnatomicalBodyZoneMask:
             kps_list = copy.deepcopy(pose_keypoint) if isinstance(pose_keypoint, list) else [copy.deepcopy(pose_keypoint)]
             avail_ids = []
 
-        img_np = None
-        if images is not None:
-            arr = images.detach().cpu().numpy()
-            if arr.ndim == 3:
-                arr = arr[None, ...]
-            img_np = np.clip(arr * 255.0, 0, 255).astype(np.uint8)
-
         occ_ext_np = None
         if occluder_mask is not None:
             if occluder_mask.ndim == 2:
                 occluder_mask = occluder_mask.unsqueeze(0)
-            occ_ext_np = np.clip(occluder_mask.detach().cpu().numpy().astype(np.float32), 0.0, 1.0)
+            occ_ext_np = occluder_mask.detach().cpu().numpy().astype(np.float32, copy=False)
 
         surf_mode = str(surface_filter or "all_pixels")
-        if surf_mode != "all_pixels" and img_np is None:
+        if surf_mode != "all_pixels" and images is None:
             print(f"[AnatomicalBodyZoneMask] surface_filter='{surf_mode}' requires 'images' connected; falling back to all_pixels.")
             surf_mode = "all_pixels"
+        need_frame_rgb = (images is not None) and (need_dbg or surf_mode != "all_pixels")
 
         inc_set = _parse_zone_set(include_zones)
         per_frame_person = _resolve_target_person_per_frame(
@@ -2933,13 +3044,16 @@ class AnatomicalBodyZoneMask:
             else None
         )
 
-        out_sel, out_exc, out_seam, out_dbg = [], [], [], []
+        sel_arr = np.empty((num_frames, mh, mw), dtype=np.float32) if need_sel else None
+        exc_arr = np.empty((num_frames, mh, mw), dtype=np.float32) if need_exc else None
+        seam_arr = np.empty((num_frames, mh, mw), dtype=np.float32) if need_seam else None
+        dbg_arr = np.empty((num_frames, mh, mw, 3), dtype=np.float32) if need_dbg else None
         teal = np.array([0.18, 0.83, 0.75], dtype=np.float32)
         amber = np.array([0.98, 0.57, 0.24], dtype=np.float32)
         magenta = np.array([0.91, 0.47, 0.98], dtype=np.float32)
 
         for t in range(num_frames):
-            m2d = mask_np[t]
+            m2d = np.clip(mask_np[t], 0.0, 1.0)
             zones = _build_zone_primitives(smooth_maps[t])
             sel_m = np.zeros((mh, mw), dtype=np.float32)
             exc_m = np.zeros((mh, mw), dtype=np.float32)
@@ -2947,11 +3061,7 @@ class AnatomicalBodyZoneMask:
             bicep_only = np.zeros((mh, mw), dtype=np.float32)
             fg_guard_full = np.zeros((mh, mw), dtype=np.float32)
 
-            frame_rgb_u8 = None
-            if img_np is not None:
-                frame_rgb_u8 = img_np[min(t, img_np.shape[0] - 1)]
-                if frame_rgb_u8.shape[1] != mw or frame_rgb_u8.shape[0] != mh:
-                    frame_rgb_u8 = cv2.resize(frame_rgb_u8, (mw, mh), interpolation=cv2.INTER_AREA)
+            frame_rgb_u8 = _img_frame_u8(images, t, mw, mh) if need_frame_rgb else None
 
             ys_nz, xs_nz = np.where(m2d > 1e-3)
             if len(ys_nz) > 0 and zones:
@@ -3044,48 +3154,54 @@ class AnatomicalBodyZoneMask:
                 sel_m = np.maximum(sel_m, bicep_dil)
 
             if occ_ext_np is not None:
-                occ_f = occ_ext_np[min(t, occ_ext_np.shape[0] - 1)]
+                occ_f = np.clip(occ_ext_np[min(t, occ_ext_np.shape[0] - 1)], 0.0, 1.0)
                 if occ_f.shape != (mh, mw):
                     occ_f = cv2.resize(occ_f, (mw, mh), interpolation=cv2.INTER_LINEAR)
                 sel_m = np.clip(sel_m - occ_f, 0.0, 1.0)
                 exc_m = np.clip(np.maximum(exc_m, m2d * occ_f), 0.0, 1.0)
 
             sel_m = np.clip(sel_m, 0.0, 1.0)
-            out_sel.append(sel_m)
-            out_exc.append(exc_m)
-            out_seam.append(seam_m)
+            if sel_arr is not None:
+                sel_arr[t] = sel_m
+            if exc_arr is not None:
+                exc_arr[t] = exc_m
+            if seam_arr is not None:
+                seam_arr[t] = seam_m
 
-            # Debug visualization
-            if frame_rgb_u8 is not None:
-                dbg = frame_rgb_u8.astype(np.float32) / 255.0
-            else:
-                dbg = np.full((mh, mw, 3), (18 / 255.0, 24 / 255.0, 27 / 255.0), dtype=np.float32)
+            # Debug visualization ONLY when Slot 3 is wired downstream
+            if dbg_arr is not None:
+                if frame_rgb_u8 is not None:
+                    dbg = frame_rgb_u8.astype(np.float32) / 255.0
+                else:
+                    dbg = np.full((mh, mw, 3), (18 / 255.0, 24 / 255.0, 27 / 255.0), dtype=np.float32)
 
-            dbg = dbg * (1.0 - (sel_m * 0.45)[:, :, None]) + teal[None, None, :] * (sel_m * 0.45)[:, :, None]
-            dbg = dbg * (1.0 - (exc_m * 0.36)[:, :, None]) + amber[None, None, :] * (exc_m * 0.36)[:, :, None]
-            dbg = dbg * (1.0 - (seam_m * 0.70)[:, :, None]) + magenta[None, None, :] * (seam_m * 0.70)[:, :, None]
-            dbg_u8 = np.clip(dbg * 255.0, 0, 255).astype(np.uint8)
+                dbg = dbg * (1.0 - (sel_m * 0.45)[:, :, None]) + teal[None, None, :] * (sel_m * 0.45)[:, :, None]
+                dbg = dbg * (1.0 - (exc_m * 0.36)[:, :, None]) + amber[None, None, :] * (exc_m * 0.36)[:, :, None]
+                dbg = dbg * (1.0 - (seam_m * 0.70)[:, :, None]) + magenta[None, None, :] * (seam_m * 0.70)[:, :, None]
+                dbg_u8 = np.clip(dbg * 255.0, 0, 255).astype(np.uint8)
 
-            line_t = max(2, int(round(min(mw, mh) / 380.0)))
-            jm = smooth_maps[t]
-            for a, b in LIMB_SEQ:
-                if a in jm and b in jm:
-                    p1 = (int(round(jm[a][0])), int(round(jm[a][1])))
-                    p2 = (int(round(jm[b][0])), int(round(jm[b][1])))
-                    cv2.line(dbg_u8, p1, p2, (200, 225, 232), max(1, line_t - 1), cv2.LINE_AA)
-            for zn, zspec in zones.items():
-                if not zspec.get("pts"):
-                    continue
-                px, py = zspec["pts"][0]
-                col = (94, 234, 212) if zn in inc_set else (251, 146, 60)
-                cv2.circle(dbg_u8, (int(round(px)), int(round(py))), line_t + 2, col, -1, cv2.LINE_AA)
-            out_dbg.append(dbg_u8.astype(np.float32) / 255.0)
+                line_t = max(2, int(round(min(mw, mh) / 380.0)))
+                jm = smooth_maps[t]
+                for a, b in LIMB_SEQ:
+                    if a in jm and b in jm:
+                        p1 = (int(round(jm[a][0])), int(round(jm[a][1])))
+                        p2 = (int(round(jm[b][0])), int(round(jm[b][1])))
+                        cv2.line(dbg_u8, p1, p2, (200, 225, 232), max(1, line_t - 1), cv2.LINE_AA)
+                for zn, zspec in zones.items():
+                    if not zspec.get("pts"):
+                        continue
+                    px, py = zspec["pts"][0]
+                    col = (94, 234, 212) if zn in inc_set else (251, 146, 60)
+                    cv2.circle(dbg_u8, (int(round(px)), int(round(py))), line_t + 2, col, -1, cv2.LINE_AA)
+                dbg_arr[t] = dbg_u8.astype(np.float32) / 255.0
 
+        stub_m = torch.zeros((1, 1, 1), dtype=torch.float32)
+        stub_i = torch.zeros((1, 1, 1, 3), dtype=torch.float32)
         return (
-            torch.from_numpy(np.stack(out_sel, axis=0)),
-            torch.from_numpy(np.stack(out_exc, axis=0)),
-            torch.from_numpy(np.stack(out_seam, axis=0)),
-            torch.from_numpy(np.stack(out_dbg, axis=0)),
+            torch.from_numpy(sel_arr) if sel_arr is not None else stub_m,
+            torch.from_numpy(exc_arr) if exc_arr is not None else stub_m,
+            torch.from_numpy(seam_arr) if seam_arr is not None else stub_m,
+            torch.from_numpy(dbg_arr) if dbg_arr is not None else stub_i,
         )
 
 
@@ -3314,23 +3430,22 @@ class PoseToSectionalPoints:
             kps_list = copy.deepcopy(pose_keypoint) if isinstance(pose_keypoint, list) else [copy.deepcopy(pose_keypoint)]
             avail_ids = []
 
-        img_np = None
-        if images is not None:
-            arr = images.detach().cpu().numpy()
-            if arr.ndim == 3:
-                arr = arr[None, ...]
-            img_np = np.clip(arr * 255.0, 0, 255).astype(np.uint8)
-
         mask_np = None
         if target_mask is not None:
             if target_mask.ndim == 2:
                 target_mask = target_mask.unsqueeze(0)
-            mask_np = np.clip(target_mask.detach().cpu().numpy().astype(np.float32), 0.0, 1.0)
+            mask_np = target_mask.detach().cpu().numpy().astype(np.float32, copy=False)
 
         first_f = kps_list[0] if kps_list else {}
-        out_w = int(img_np.shape[2]) if img_np is not None else int(first_f.get("canvas_width") or 512)
-        out_h = int(img_np.shape[1]) if img_np is not None else int(first_f.get("canvas_height") or 512)
-        num_frames = max(len(kps_list), img_np.shape[0] if img_np is not None else 0, 1)
+        if images is not None:
+            n_img = int(images.shape[0]) if images.ndim == 4 else 1
+            out_h = int(images.shape[1]) if images.ndim == 4 else int(images.shape[0])
+            out_w = int(images.shape[2]) if images.ndim == 4 else int(images.shape[1])
+        else:
+            n_img = 0
+            out_w = int(first_f.get("canvas_width") or 512)
+            out_h = int(first_f.get("canvas_height") or 512)
+        num_frames = max(len(kps_list), n_img, 1)
 
         pos_set = _parse_zone_set(positive_zones)
         manual_neg_set = _parse_zone_set(negative_zones) - pos_set  # positive wins on accidental duplicate
@@ -3517,11 +3632,9 @@ class PoseToSectionalPoints:
         else:
             bbox_out = [{"startX": 0, "startY": 0, "endX": out_w - 1, "endY": out_h - 1}]
 
-        # Render annotated preview_frame
-        if img_np is not None:
-            prev = img_np[min(best_t, img_np.shape[0] - 1)].copy()
-            if prev.shape[1] != out_w or prev.shape[0] != out_h:
-                prev = cv2.resize(prev, (out_w, out_h), interpolation=cv2.INTER_AREA)
+        # Render annotated preview_frame (extracts strictly the single best_t frame — zero full-clip RAM spike!)
+        if images is not None:
+            prev = _img_frame_u8(images, best_t, out_w, out_h).copy()
         else:
             prev = np.full((out_h, out_w, 3), (18, 24, 27), dtype=np.uint8)
 
