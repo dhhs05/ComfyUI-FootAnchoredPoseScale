@@ -3,7 +3,7 @@ import { app } from "../../scripts/app.js";
 const STYLE_ID = "vfx-ausboss-pose-suite-style";
 
 const TRACK_COLORS = [
-  { id: 0, hex: "#2dd4bf", name: "Cyan" },
+  { id: 0, hex: "#22d3ee", name: "Cyan" },
   { id: 1, hex: "#fb923c", name: "Orange" },
   { id: 2, hex: "#a3e635", name: "Lime" },
   { id: 3, hex: "#e879f9", name: "Magenta" },
@@ -16,18 +16,19 @@ const CSS = `
 .vfx-ab-root {
   box-sizing: border-box;
   width: 100%;
+  border-top: 1px solid #42222b;
   padding: 6px 2px 4px 2px;
   display: flex;
   flex-direction: column;
   gap: 8px;
   font-family: Inter, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
-  color: #e6f1f4;
+  color: #e8dfe2;
   user-select: none;
   -webkit-user-select: none;
 }
 .vfx-ab-card {
-  background: #0f1618;
-  border: 1px solid #22353b;
+  background: #0b0a0c;
+  border: 1px solid #291c20;
   border-radius: 8px;
   padding: 8px 10px;
   display: flex;
@@ -45,7 +46,7 @@ const CSS = `
   font-weight: 600;
   letter-spacing: 0.06em;
   text-transform: uppercase;
-  color: #7ea0aa;
+  color: #948389;
 }
 .vfx-ab-badge {
   font-size: 11px;
@@ -53,20 +54,20 @@ const CSS = `
   font-variant-numeric: tabular-nums;
   padding: 1px 7px;
   border-radius: 999px;
-  background: #14424d;
-  color: #5eead4;
-  border: 1px solid #226675;
+  background: #261419;
+  color: #d97b8b;
+  border: 1px solid #42222b;
 }
 .vfx-ab-badge.custom-range {
-  background: #2b3e30;
+  background: #3b2a10;
   color: #fde68a;
   border-color: #eab308;
 }
 .vfx-ab-text-input {
   width: 72px;
-  background: #0a1012;
-  color: #f0f9fb;
-  border: 1px solid #243b42;
+  background: #070608;
+  color: #faf4f5;
+  border: 1px solid #291c20;
   border-radius: 6px;
   font-size: 11px;
   font-weight: 700;
@@ -76,16 +77,16 @@ const CSS = `
   text-align: center;
 }
 .vfx-ab-text-input:focus {
-  border-color: #2dd4bf;
-  color: #5eead4;
+  border-color: #b85364;
+  color: #d97b8b;
 }
 .vfx-ab-num-input {
   position: relative;
   z-index: 2;
   width: 66px;
-  background: #081012;
-  color: #5eead4;
-  border: 1px solid #2dd4bf;
+  background: #070608;
+  color: #d97b8b;
+  border: 1px solid #b85364;
   border-radius: 4px;
   font-size: 11px;
   font-weight: 700;
@@ -112,8 +113,8 @@ const CSS = `
   width: 58px;
   height: 52px;
   border-radius: 6px;
-  background: #0a1012;
-  border: 1px solid #1d2e33;
+  background: #070608;
+  border: 1px solid #291c20;
   display: flex;
   align-items: center;
   justify-content: center;
@@ -123,8 +124,8 @@ const CSS = `
   position: relative;
   height: 23px;
   border-radius: 6px;
-  background: #0a1012;
-  border: 1px solid #1f3338;
+  background: #070608;
+  border: 1px solid #291c20;
   cursor: ew-resize;
   overflow: hidden;
   display: flex;
@@ -134,11 +135,11 @@ const CSS = `
   transition: border-color 0.12s;
 }
 .vfx-ab-scrub:hover {
-  border-color: #2b5966;
+  border-color: #42222b;
 }
 .vfx-ab-scrub.editing {
   cursor: text;
-  border-color: #2dd4bf;
+  border-color: #b85364;
 }
 .vfx-ab-scrub.over-range {
   border-color: #eab308;
@@ -148,19 +149,19 @@ const CSS = `
   left: 0;
   top: 0;
   bottom: 0;
-  background: linear-gradient(90deg, #14424d 0%, #1d6f7d 100%);
+  background: linear-gradient(90deg, #261419 0%, #42222b 100%);
   pointer-events: none;
   transition: width 0.03s linear;
 }
 .vfx-ab-scrub.over-range .vfx-ab-scrub-fill {
-  background: linear-gradient(90deg, #14424d 0%, #24787d 70%, #856b1f 100%);
+  background: linear-gradient(90deg, #261419 0%, #4a2530 70%, #856b1f 100%);
 }
 .vfx-ab-scrub-edge {
   position: absolute;
   top: 2px;
   bottom: 2px;
   width: 2px;
-  background: #5eead4;
+  background: #d97b8b;
   border-radius: 2px;
   pointer-events: none;
 }
@@ -172,7 +173,7 @@ const CSS = `
   z-index: 1;
   font-size: 11px;
   font-weight: 600;
-  color: #cfe4ea;
+  color: #e8dfe2;
   pointer-events: none;
 }
 .vfx-ab-scrub-num {
@@ -196,9 +197,9 @@ const CSS = `
 }
 .vfx-ab-pill {
   flex: 1;
-  border: 1px solid #22353b;
-  background: #121c1f;
-  color: #8daeb8;
+  border: 1px solid #291c20;
+  background: #100f11;
+  color: #948389;
   font-size: 11px;
   font-weight: 600;
   padding: 5px 6px;
@@ -209,14 +210,14 @@ const CSS = `
   white-space: nowrap;
 }
 .vfx-ab-pill:hover {
-  border-color: #2e6775;
-  color: #d6edf2;
+  border-color: #42222b;
+  color: #e8dfe2;
 }
 .vfx-ab-pill.active {
-  background: #14424d;
-  border-color: #2dd4bf;
-  color: #ecfeff;
-  box-shadow: inset 0 0 0 1px rgba(45, 212, 191, 0.25);
+  background: rgba(184, 83, 100, 0.20);
+  border-color: #b85364;
+  color: #faf4f5;
+  box-shadow: inset 0 0 0 1px rgba(184, 83, 100, 0.25);
 }
 .vfx-ab-id-pill {
   flex: 1;
@@ -224,9 +225,9 @@ const CSS = `
   align-items: center;
   justify-content: center;
   gap: 4px;
-  border: 1px solid #22353b;
-  background: #0a1012;
-  color: #8daeb8;
+  border: 1px solid #291c20;
+  background: #070608;
+  color: #948389;
   font-size: 11px;
   font-weight: 700;
   font-variant-numeric: tabular-nums;
@@ -236,7 +237,7 @@ const CSS = `
   transition: all 0.12s;
 }
 .vfx-ab-id-pill:hover {
-  border-color: #365761;
+  border-color: #42222b;
   color: #ffffff;
 }
 .vfx-ab-id-pill .swatch {
@@ -245,8 +246,8 @@ const CSS = `
   border-radius: 50%;
 }
 .vfx-ab-id-pill.active {
-  background: #14424d;
-  color: #ffffff;
+  background: rgba(184, 83, 100, 0.20);
+  color: #faf4f5;
 }
 .vfx-ab-chip {
   flex: 1;
@@ -254,9 +255,9 @@ const CSS = `
   align-items: center;
   justify-content: center;
   gap: 5px;
-  border: 1px solid #22353b;
-  background: #0a1012;
-  color: #708d96;
+  border: 1px solid #291c20;
+  background: #070608;
+  color: #827278;
   font-size: 11px;
   font-weight: 600;
   padding: 5px 6px;
@@ -266,24 +267,24 @@ const CSS = `
   white-space: nowrap;
 }
 .vfx-ab-chip:hover {
-  border-color: #2e6775;
-  color: #cfe4ea;
+  border-color: #42222b;
+  color: #e8dfe2;
 }
 .vfx-ab-chip .dot {
   width: 6px;
   height: 6px;
   border-radius: 50%;
-  background: #3a5259;
+  background: #362229;
   transition: background 0.12s, box-shadow 0.12s;
 }
 .vfx-ab-chip.on {
-  background: #14424d;
-  border-color: #2dd4bf;
-  color: #ecfeff;
+  background: rgba(184, 83, 100, 0.20);
+  border-color: #b85364;
+  color: #faf4f5;
 }
 .vfx-ab-chip.on .dot {
-  background: #5eead4;
-  box-shadow: 0 0 6px #5eead4;
+  background: #d97b8b;
+  box-shadow: 0 0 6px #d97b8b;
 }
 .vfx-ab-grid2 {
   display: grid;
@@ -303,8 +304,8 @@ const CSS = `
   width: 132px;
   flex-shrink: 0;
   border-radius: 7px;
-  background: #0a1012;
-  border: 1px solid #1d2e33;
+  background: #070608;
+  border: 1px solid #291c20;
   padding: 5px 4px 4px 4px;
   display: flex;
   flex-direction: column;
@@ -319,25 +320,25 @@ const CSS = `
   overflow: visible;
 }
 .vfx-zone-shape {
-  fill: #162328;
-  stroke: #2c4650;
+  fill: #161215;
+  stroke: #291c20;
   stroke-width: 1.35;
   stroke-linejoin: round;
   cursor: pointer;
   transition: fill 0.11s ease, stroke 0.11s ease, filter 0.11s ease;
 }
 .vfx-zone-shape:hover {
-  fill: #203740;
+  fill: #291c20;
   stroke: #7dd3fc;
 }
 .vfx-zone-shape.inc {
-  fill: #148a82;
-  stroke: #5eead4;
-  filter: drop-shadow(0 0 3px rgba(94, 234, 212, 0.35));
+  fill: #9c4353;
+  stroke: #d97b8b;
+  filter: drop-shadow(0 0 3px rgba(184, 83, 100, 0.35));
 }
 .vfx-zone-shape.inc:hover {
-  fill: #19a399;
-  stroke: #99f6e4;
+  fill: #b85364;
+  stroke: #e5a3af;
 }
 .vfx-zone-shape.pos {
   fill: #15803d;
@@ -365,7 +366,7 @@ const CSS = `
 .vfx-ab-bodymap-hint {
   font-size: 9px;
   font-weight: 600;
-  color: #7ea0aa;
+  color: #948389;
   text-align: center;
   line-height: 1.2;
   min-height: 12px;
@@ -389,9 +390,9 @@ const CSS = `
 }
 .vfx-ab-preset-btn {
   width: 100%;
-  border: 1px solid #22353b;
-  background: #121c1f;
-  color: #9ab9c2;
+  border: 1px solid #291c20;
+  background: #100f11;
+  color: #a8979d;
   font-size: 10.5px;
   font-weight: 600;
   padding: 5px 7px;
@@ -404,14 +405,14 @@ const CSS = `
   text-overflow: ellipsis;
 }
 .vfx-ab-preset-btn:hover {
-  border-color: #2e6775;
-  color: #ecfeff;
-  background: #17272c;
+  border-color: #42222b;
+  color: #faf4f5;
+  background: #171316;
 }
 .vfx-ab-preset-btn.active {
-  background: #14424d;
-  border-color: #2dd4bf;
-  color: #ecfeff;
+  background: rgba(184, 83, 100, 0.20);
+  border-color: #b85364;
+  color: #faf4f5;
 }
 .vfx-ab-legend {
   display: flex;
@@ -420,7 +421,7 @@ const CSS = `
   flex-wrap: wrap;
   font-size: 9.5px;
   font-weight: 600;
-  color: #7ea0aa;
+  color: #948389;
   padding-top: 2px;
 }
 .vfx-ab-legend-item {
@@ -444,13 +445,74 @@ function ensureStyles() {
   document.head.appendChild(style);
 }
 
+function safeWidgets(node) {
+  return Array.isArray(node?.widgets) ? node.widgets : [];
+}
+
+function findWidget(node, name) {
+  return safeWidgets(node).find((item) => item && item.name === name) || null;
+}
+
+function getNodeBoundingSize(node, fallbackW = 360, fallbackH = 260) {
+  try {
+    if (typeof node?.getBounding === "function") {
+      const b = node.getBounding();
+      if (b && b.length >= 4 && Number.isFinite(b[2]) && b[2] > 0) {
+        return [b[2], b[3]];
+      }
+    }
+  } catch (_) {}
+  const w = Number(node?.size?.[0]);
+  const h = Number(node?.size?.[1]);
+  return [
+    Number.isFinite(w) && w > 0 ? w : fallbackW,
+    Number.isFinite(h) && h > 0 ? h : fallbackH,
+  ];
+}
+
+function removeAusBossWidget(node, widget) {
+  if (!node || !widget) return;
+  try {
+    if (typeof node.removeWidget === "function") {
+      node.removeWidget(widget);
+    }
+  } catch (_) {}
+}
+
+function mountAusBossDOMWidget(node, name, element, options = {}) {
+  const existing = findWidget(node, name);
+  if (existing) removeAusBossWidget(node, existing);
+  const opts = { serialize: false, hideOnZoom: false, ...options };
+  let domW = null;
+  if (typeof node.addDOMWidget === "function") {
+    domW = node.addDOMWidget(name, "custom", element, opts);
+  } else if (typeof node.addCustomWidget === "function") {
+    domW = node.addCustomWidget({
+      name,
+      type: "custom",
+      element,
+      serialize: false,
+      options: opts,
+      computeSize: (width) => [Math.max(320, width || 360), Number(opts.getMinHeight?.() || 220)],
+      draw: () => {},
+    });
+  }
+  if (domW) {
+    domW.serialize = false;
+    if (domW.options && typeof domW.options === "object") domW.options.serialize = false;
+  }
+  return domW;
+}
+
 function hideRealWidget(w) {
-  if (!w || w._vfxHidden) return;
+  if (!w) return;
   w._vfxHidden = true;
   w.hidden = true;
   w.computeSize = () => [0, -4];
   w.draw = () => {};
   if (w.inputEl) w.inputEl.style.display = "none";
+  if (w.element) w.element.style.display = "none";
+  if (w.options && typeof w.options === "object") w.options.hidden = true;
 }
 
 // Mirrors AusBoss's widgetTooltip(): pulls hover text from the hidden widget
@@ -465,37 +527,77 @@ function widgetTooltip(node, name, widget = null) {
   return typeof text === "string" ? text : "";
 }
 
-function setWidgetValue(node, widget, val) {
+function setWidgetValue(node, widget, val, notifyGraph = true) {
   if (!widget) return;
   const prev = widget.value;
-  widget.value = val;
-  if (typeof widget.callback === "function") {
-    widget.callback(val, app.canvas, node, [0, 0], null);
+  if (node) node._vfxInternalWidgetSet = true;
+  try {
+    let usedSetValue = false;
+    if (typeof widget.setValue === "function") {
+      try {
+        widget.setValue(val, { e: null, node, canvas: app.canvas });
+        usedSetValue = true;
+      } catch (_) {
+        try {
+          widget.setValue(val);
+          usedSetValue = true;
+        } catch (_) {}
+      }
+    }
+    if (!usedSetValue || widget.value !== val) {
+      widget.value = val;
+    }
+    if (!usedSetValue && typeof widget.callback === "function") {
+      try { widget.callback(val, app.canvas, node, [0, 0], null); } catch (_) {}
+    }
+    try { node?.onWidgetChanged?.(widget.name, val, prev, widget); } catch (_) {}
+  } finally {
+    if (node) node._vfxInternalWidgetSet = false;
   }
-  node.onWidgetChanged?.(widget.name, val, prev, widget);
-  node.setDirtyCanvas(true, true);
-  app.graph?.setDirtyCanvas(true, true);
+  if (notifyGraph) {
+    try { node?.graph?.change?.(); } catch (_) {}
+    try { app.graph?.change?.(); } catch (_) {}
+  }
+  try { node?.setDirtyCanvas?.(true, true); } catch (_) {}
+  try { app.graph?.setDirtyCanvas?.(true, true); } catch (_) {}
+}
+
+function bindSubgraphWidgetSync(node, onExternalSync) {
+  if (!node || typeof onExternalSync !== "function") return;
+  for (const w of safeWidgets(node)) {
+    if (!w || w.name === "ausboss_vfx_panel" || w._vfxN2SyncBound) continue;
+    w._vfxN2SyncBound = true;
+    const origCb = w.callback;
+    w.callback = function (...args) {
+      const r = typeof origCb === "function" ? origCb.apply(this, args) : undefined;
+      if (!node._vfxInternalWidgetSet) {
+        try { onExternalSync(); } catch (_) {}
+      }
+      return r;
+    };
+  }
 }
 
 // Mirrors AusBoss's resetUnknownValues(): when an older saved workflow loads
 // into a newer node with appended inputs, ComfyUI can populate new widgets
 // with "" or undefined. Reset any invalid value back to its safe default.
 function sanitizeWidgets(node, fallbacks) {
-  if (!node?.widgets) return;
+  const widgets = safeWidgets(node);
+  if (!widgets.length) return;
   for (const [name, fallback] of Object.entries(fallbacks)) {
-    const w = node.widgets.find((item) => item?.name === name);
+    const w = findWidget(node, name);
     if (!w) continue;
     const vals = typeof w.options?.values === "function" ? w.options.values(w) : w.options?.values;
     if (Array.isArray(vals)) {
-      if (!vals.includes(w.value)) w.value = fallback;
+      if (!vals.includes(w.value)) setWidgetValue(node, w, fallback, false);
     } else if (typeof fallback === "boolean") {
-      if (typeof w.value !== "boolean") w.value = fallback;
+      if (typeof w.value !== "boolean") setWidgetValue(node, w, fallback, false);
     } else if (typeof fallback === "number") {
       if (w.value === "" || w.value === null || w.value === undefined || !Number.isFinite(Number(w.value))) {
-        w.value = fallback;
+        setWidgetValue(node, w, fallback, false);
       }
     } else if (w.value === null || w.value === undefined) {
-      w.value = fallback;
+      setWidgetValue(node, w, fallback, false);
     }
   }
 }
@@ -710,7 +812,7 @@ function buildSilhouetteSVG() {
   floor.setAttribute("y1", "46");
   floor.setAttribute("x2", "52");
   floor.setAttribute("y2", "46");
-  floor.setAttribute("stroke", "#2c5b66");
+  floor.setAttribute("stroke", "#42222b");
   floor.setAttribute("stroke-width", "1.5");
   floor.setAttribute("stroke-dasharray", "3 2");
   svg.appendChild(floor);
@@ -733,8 +835,8 @@ function buildSilhouetteSVG() {
     return g;
   };
 
-  const ghost = stickGroup("#4a6670", 0.55);
-  const live = stickGroup("#5eead4", 1.0);
+  const ghost = stickGroup("#42222b", 0.55);
+  const live = stickGroup("#d97b8b", 1.0);
   svg.append(ghost, live);
 
   const updateScale = (s) => {
@@ -745,7 +847,7 @@ function buildSilhouetteSVG() {
     const tx = 29 * (1 - vis);
     const ty = 46 * (1 - vis);
     live.setAttribute("transform", `translate(${tx.toFixed(2)}, ${ty.toFixed(2)}) scale(${vis.toFixed(3)})`);
-    live.setAttribute("stroke", eff > 1.605 ? "#fde047" : "#5eead4");
+    live.setAttribute("stroke", eff > 1.605 ? "#fde047" : "#d97b8b");
   };
 
   return { svg, updateScale };
@@ -756,30 +858,163 @@ function attachAusBossTheme(nodeType, buildPanelFn, defaultSize) {
   nodeType.prototype.onNodeCreated = function () {
     const res = origOnNodeCreated?.apply(this, arguments);
     ensureStyles();
-    this.color = "#14424d";
-    this.bgcolor = "#161f21";
+    this.color = "#261419";
+    this.bgcolor = "#100f11";
 
     const { root, syncUI, minHeight } = buildPanelFn(this);
     this._vfxSyncUI = syncUI;
 
-    this.addDOMWidget("ausboss_vfx_panel", "custom", root, {
-      serialize: false,
-      hideOnZoom: false,
+    const domW = mountAusBossDOMWidget(this, "ausboss_vfx_panel", root, {
       getMinHeight: () => minHeight,
     });
+    this._vfxDomW = domW;
+    bindSubgraphWidgetSync(this, () => {
+      this._vfxSyncUI?.();
+      this._vfxAutoResize?.update(false);
+    });
+
+    // Live DOM-measured interactive auto-resize (Nodes 2.0 getBounding() safe)
+    const minW = Math.max(320, Number(defaultSize?.[0] || 360));
+    let lastAutoH = 0;
+    let autoRaf = 0;
+    const syncDomHeight = (force = false) => {
+      if (!root || !root.isConnected) return;
+      const measured = Math.ceil(root.scrollHeight || root.getBoundingClientRect().height || 0);
+      if (measured < 60) return;
+      if (!force && Math.abs(measured - lastAutoH) <= 2) return;
+      lastAutoH = measured;
+      const [boundW] = getNodeBoundingSize(this, minW, measured + 54);
+      const curW = Math.max(boundW, minW);
+      if (domW) domW.computeSize = (width) => [Math.max(minW, width || curW), measured + 8];
+      const slotsH = Math.max(this.inputs?.length || 0, this.outputs?.length || 0) * 20 + 36;
+      this.setSize([curW, Math.max(measured + 54, slotsH)]);
+      this.setDirtyCanvas?.(true, true);
+      app.graph?.setDirtyCanvas?.(true, true);
+      app.canvas?.setDirty?.(true, true);
+    };
+    const scheduleAutoH = (force = false) => {
+      if (autoRaf) cancelAnimationFrame(autoRaf);
+      autoRaf = requestAnimationFrame(() => { autoRaf = 0; syncDomHeight(force); });
+    };
+    const ro = new ResizeObserver(() => scheduleAutoH(false));
+    ro.observe(root);
+    this._vfxAutoResize = { update: scheduleAutoH, disconnect: () => { if (autoRaf) cancelAnimationFrame(autoRaf); ro.disconnect(); } };
 
     syncUI();
+    syncWiredOutputsWidget(this);
     this.setSize(defaultSize);
+    scheduleAutoH(true);
     return res;
   };
 
-  const origOnConfigure = nodeType.prototype.onConfigure;
+function computeActiveWiredOutputs(node) {
+  const outs = node?.outputs;
+  const graph = node?.graph || app?.graph;
+  if (!Array.isArray(outs) || !outs.length || !graph) return "";
+  const linksMap = graph.links || {};
+  const allNodes = graph._nodes || graph.nodes || [];
+  const getLink = (lid) => {
+    if (lid === null || lid === undefined) return null;
+    if (typeof linksMap.get === "function") return linksMap.get(lid) || null;
+    return linksMap[lid] || linksMap[String(lid)] || null;
+  };
+  const getNodeById = (nid) => {
+    if (typeof graph.getNodeById === "function") return graph.getNodeById(nid);
+    return allNodes.find((n) => String(n?.id) === String(nid)) || null;
+  };
+  const hasActiveConsumerFromNode = (startNode, visited) => {
+    if (!startNode) return false;
+    const key = String(startNode.id);
+    if (visited.has(key)) return false;
+    visited.add(key);
+    if (startNode.mode === 2) return false;
+    const nType = String(startNode.type || startNode.comfyClass || "");
+    if (nType === "SetNode") {
+      const varName = String(startNode.widgets?.[0]?.value ?? startNode.widgets_values?.[0] ?? "");
+      if (!varName) return true;
+      for (const cand of allNodes) {
+        if (!cand || cand.mode === 2) continue;
+        const cType = String(cand.type || cand.comfyClass || "");
+        if (cType !== "GetNode") continue;
+        const cVar = String(cand.widgets?.[0]?.value ?? cand.widgets_values?.[0] ?? "");
+        if (cVar !== varName) continue;
+        if (hasActiveConsumerFromOutputs(cand, visited)) return true;
+      }
+      return false;
+    }
+    if (nType === "Reroute" || nType === "RerouteNode" || startNode.mode === 4) {
+      return hasActiveConsumerFromOutputs(startNode, visited);
+    }
+    return true;
+  };
+  const hasActiveConsumerFromOutputs = (srcNode, visited) => {
+    const srcOuts = srcNode?.outputs;
+    if (!Array.isArray(srcOuts)) return false;
+    for (const o of srcOuts) {
+      const oLinks = o?.links;
+      if (!Array.isArray(oLinks) || !oLinks.length) continue;
+      for (const lid of oLinks) {
+        const lk = getLink(lid);
+        if (!lk) continue;
+        if (hasActiveConsumerFromNode(getNodeById(lk.target_id), visited)) return true;
+      }
+    }
+    return false;
+  };
+  const activeSlots = [];
+  for (let slotIdx = 0; slotIdx < outs.length; slotIdx++) {
+    const oLinks = outs[slotIdx]?.links;
+    if (!Array.isArray(oLinks) || !oLinks.length) continue;
+    const visited = new Set([String(node.id)]);
+    for (const lid of oLinks) {
+      const lk = getLink(lid);
+      if (!lk) continue;
+      if (hasActiveConsumerFromNode(getNodeById(lk.target_id), visited)) {
+        activeSlots.push(slotIdx);
+        break;
+      }
+    }
+  }
+  return activeSlots.length ? activeSlots.join(",") : "none";
+}
+
+function syncWiredOutputsWidget(node) {
+  const w = findWidget(node, "wired_outputs");
+  if (!w) return;
+  hideRealWidget(w);
+  const next = computeActiveWiredOutputs(node);
+  if (typeof next === "string" && w.value !== next) {
+    setWidgetValue(node, w, next, false);
+  }
+}
+
+const origOnConfigure = nodeType.prototype.onConfigure;
   nodeType.prototype.onConfigure = function () {
     const res = origOnConfigure?.apply(this, arguments);
-    this.color = "#14424d";
-    this.bgcolor = "#161f21";
+    this.color = "#261419";
+    this.bgcolor = "#100f11";
+    bindSubgraphWidgetSync(this, () => {
+      this._vfxSyncUI?.();
+      this._vfxAutoResize?.update(false);
+    });
     this._vfxSyncUI?.();
+    syncWiredOutputsWidget(this);
+    this._vfxAutoResize?.update(true);
     return res;
+  };
+
+  const origOnConnectionsChange = nodeType.prototype.onConnectionsChange;
+  nodeType.prototype.onConnectionsChange = function () {
+    const res = origOnConnectionsChange?.apply(this, arguments);
+    syncWiredOutputsWidget(this);
+    this._vfxAutoResize?.update(false);
+    return res;
+  };
+
+  const origOnRemoved = nodeType.prototype.onRemoved;
+  nodeType.prototype.onRemoved = function () {
+    this._vfxAutoResize?.disconnect?.();
+    return origOnRemoved ? origOnRemoved.apply(this, arguments) : undefined;
   };
 }
 
@@ -787,7 +1022,7 @@ function attachAusBossTheme(nodeType, buildPanelFn, defaultSize) {
 // Node 1 UI: PoseTrackAssignIDs
 // ---------------------------------------------------------------------------
 function buildTrackerPanel(node) {
-  const getW = (name) => node.widgets?.find((w) => w.name === name);
+  const getW = (name) => findWidget(node, name);
   const wLost = getW("max_lost_frames");
   const wMin = getW("min_track_frames");
   const wThresh = getW("match_threshold");
@@ -927,7 +1162,7 @@ function buildTrackerPanel(node) {
 // Node 2 UI: PoseTrackPreview
 // ---------------------------------------------------------------------------
 function buildPreviewPanel(node) {
-  const getW = (name) => node.widgets?.find((w) => w.name === name);
+  const getW = (name) => findWidget(node, name);
   const wOp = getW("opacity");
   const wSkel = getW("show_skeleton");
   const wBox = getW("show_bbox");
@@ -1046,11 +1281,11 @@ function buildPreviewPanel(node) {
     const raw = String(wHl?.value ?? "").trim();
     const set = parseIdSet(raw);
     allBtn.classList.toggle("active", !raw);
-    allBtn.style.borderColor = !raw ? "#2dd4bf" : "#22353b";
+    allBtn.style.borderColor = !raw ? "#b85364" : "#291c20";
     idBtns.forEach(({ id, hex, btn }) => {
       const on = set.has(id);
       btn.classList.toggle("active", on);
-      btn.style.borderColor = on ? hex : "#22353b";
+      btn.style.borderColor = on ? hex : "#291c20";
     });
   };
 
@@ -1079,7 +1314,7 @@ function buildPreviewPanel(node) {
 // Node 3 UI: FootAnchoredPoseAndMaskScale
 // ---------------------------------------------------------------------------
 function buildScalerPanel(node) {
-  const getW = (name) => node.widgets?.find((w) => w.name === name);
+  const getW = (name) => findWidget(node, name);
   const wSelMode = getW("selection_mode");
   const wIndices = getW("person_indices");
   const wOthers = getW("other_people");
@@ -1457,7 +1692,7 @@ function buildScalerPanel(node) {
     idBtns.forEach(({ id, hex, btn }) => {
       const on = isTrack && set.has(id);
       btn.classList.toggle("active", on);
-      btn.style.borderColor = on ? hex : "#22353b";
+      btn.style.borderColor = on ? hex : "#291c20";
     });
   };
 
@@ -1533,11 +1768,11 @@ function makeElbowSvgPreview() {
   };
 
   // Bent arm: Shoulder(14,12) -> Elbow(26,38) -> Wrist(49,26)
-  const upperBone = mk("line", { x1: 14, y1: 12, x2: 26, y2: 38, stroke: "#2dd4bf", "stroke-width": 6, "stroke-linecap": "round", opacity: "0.75" });
+  const upperBone = mk("line", { x1: 14, y1: 12, x2: 26, y2: 38, stroke: "#b85364", "stroke-width": 6, "stroke-linecap": "round", opacity: "0.75" });
   const foreBone = mk("line", { x1: 26, y1: 38, x2: 49, y2: 26, stroke: "#fb923c", "stroke-width": 5.2, "stroke-linecap": "round", opacity: "0.85" });
   const featherBand = mk("line", { x1: 18, y1: 45, x2: 34, y2: 31, stroke: "#e879f9", "stroke-width": 6, "stroke-linecap": "round", opacity: "0.35" });
   const creaseLine = mk("line", { x1: 16, y1: 47, x2: 36, y2: 29, stroke: "#f0abfc", "stroke-width": 1.4, "stroke-dasharray": "2 2" });
-  const dotS = mk("circle", { cx: 14, cy: 12, r: 2.6, fill: "#5eead4" });
+  const dotS = mk("circle", { cx: 14, cy: 12, r: 2.6, fill: "#d97b8b" });
   const dotE = mk("circle", { cx: 26, cy: 38, r: 3.1, fill: "#ffffff", stroke: "#e879f9", "stroke-width": 1.3 });
   const dotW = mk("circle", { cx: 49, cy: 26, r: 2.4, fill: "#fb923c" });
 
@@ -1565,7 +1800,7 @@ function makeElbowSvgPreview() {
 }
 
 function buildLimbSplitPanel(node) {
-  const getW = (name) => node.widgets?.find((w) => w.name === name);
+  const getW = (name) => findWidget(node, name);
   const wSelMode = getW("selection_mode");
   const wIndices = getW("person_indices");
   const wSide = getW("side");
@@ -1835,7 +2070,7 @@ function buildLimbSplitPanel(node) {
     idBtns.forEach(({ id, hex, btn }) => {
       const on = isTrack && set.has(id);
       btn.classList.toggle("active", on);
-      btn.style.borderColor = on ? hex : "#22353b";
+      btn.style.borderColor = on ? hex : "#291c20";
     });
   };
 
@@ -1994,13 +2229,13 @@ function makeInteractiveBodyMap({ mode, onClickZone, onRightClickZone }) {
   };
 
   // Subtle R / L anatomical orientation markers (facing viewer)
-  const lblR = mk("text", { x: 8, y: 15, fill: "#486a75", "font-size": 9, "font-weight": 700, "font-family": "Inter, sans-serif" });
+  const lblR = mk("text", { x: 8, y: 15, fill: "#522a35", "font-size": 9, "font-weight": 700, "font-family": "Inter, sans-serif" });
   lblR.textContent = "R";
   const titleR = mk("title", {});
   titleR.textContent = "Viewer Left = Subject's Anatomical Right (r_*)";
   lblR.appendChild(titleR);
 
-  const lblL = mk("text", { x: 116, y: 15, fill: "#486a75", "font-size": 9, "font-weight": 700, "font-family": "Inter, sans-serif" });
+  const lblL = mk("text", { x: 116, y: 15, fill: "#522a35", "font-size": 9, "font-weight": 700, "font-family": "Inter, sans-serif" });
   lblL.textContent = "L";
   const titleL = mk("title", {});
   titleL.textContent = "Viewer Right = Subject's Anatomical Left (l_*)";
@@ -2069,7 +2304,7 @@ function makeInteractiveBodyMap({ mode, onClickZone, onRightClickZone }) {
 // Node 5 UI: AnatomicalBodyZoneMask (14-Zone Full-Body Partitioner)
 // ---------------------------------------------------------------------------
 function buildBodyZonePanel(node) {
-  const getW = (name) => node.widgets?.find((w) => w.name === name);
+  const getW = (name) => findWidget(node, name);
   const wSelMode = getW("selection_mode");
   const wIndices = getW("person_indices");
   const wIncZones = getW("include_zones");
@@ -2251,8 +2486,8 @@ function buildBodyZonePanel(node) {
   const legend = document.createElement("div");
   legend.className = "vfx-ab-legend";
   legend.innerHTML =
-    `<span class="vfx-ab-legend-item"><span class="vfx-ab-legend-dot" style="background:#5eead4"></span>Include</span>` +
-    `<span class="vfx-ab-legend-item"><span class="vfx-ab-legend-dot" style="background:#2c4650"></span>Holdout</span>`;
+    `<span class="vfx-ab-legend-item"><span class="vfx-ab-legend-dot" style="background:#d97b8b"></span>Include</span>` +
+    `<span class="vfx-ab-legend-item"><span class="vfx-ab-legend-dot" style="background:#291c20"></span>Holdout</span>`;
 
   sideCol.append(presetCol, legend);
   mapWrap.append(bodyMap.el, sideCol);
@@ -2443,7 +2678,7 @@ function buildBodyZonePanel(node) {
     idBtns.forEach(({ id, hex, btn }) => {
       const on = isTrack && set.has(id);
       btn.classList.toggle("active", on);
-      btn.style.borderColor = on ? hex : "#22353b";
+      btn.style.borderColor = on ? hex : "#291c20";
     });
   };
 
@@ -2501,7 +2736,7 @@ function buildBodyZonePanel(node) {
 // Node 6 UI: PoseToSectionalPoints (Tier 3 — Auto Best-Frame SeC-4B Seeder)
 // ---------------------------------------------------------------------------
 function buildSectionalPointsPanel(node) {
-  const getW = (name) => node.widgets?.find((w) => w.name === name);
+  const getW = (name) => findWidget(node, name);
   const wSelMode = getW("selection_mode");
   const wIndices = getW("person_indices");
   const wPosZones = getW("positive_zones");
@@ -2859,7 +3094,7 @@ function buildSectionalPointsPanel(node) {
     idBtns.forEach(({ id, hex, btn }) => {
       const on = isTrack && set.has(id);
       btn.classList.toggle("active", on);
-      btn.style.borderColor = on ? hex : "#22353b";
+      btn.style.borderColor = on ? hex : "#291c20";
     });
   };
 
@@ -2927,8 +3162,31 @@ function buildSectionalPointsPanel(node) {
 // ---------------------------------------------------------------------------
 // Register Extension for All 6 Nodes
 // ---------------------------------------------------------------------------
+const _POSE_LAZY_NODES = new Set([
+  "FootAnchoredPoseAndMaskScale",
+  "AnatomicalLimbSplitMask",
+  "AnatomicalBodyZoneMask",
+]);
+
 app.registerExtension({
   name: "PoseTrackScale.AusBossUI.Suite",
+
+  async setup() {
+    if (app && typeof app.graphToPrompt === "function" && !app._poseTrackWiredOutputsHooked) {
+      app._poseTrackWiredOutputsHooked = true;
+      const origGtp = app.graphToPrompt.bind(app);
+      app.graphToPrompt = async function (...args) {
+        try {
+          const all = app?.graph?._nodes || app?.graph?.nodes || [];
+          for (const n of all) {
+            const t = String(n?.comfyClass || n?.type || "");
+            if (_POSE_LAZY_NODES.has(t)) syncWiredOutputsWidget(n);
+          }
+        } catch {}
+        return await origGtp(...args);
+      };
+    }
+  },
 
   async beforeRegisterNodeDef(nodeType, nodeData) {
     if (nodeData.name === "PoseTrackAssignIDs") {
