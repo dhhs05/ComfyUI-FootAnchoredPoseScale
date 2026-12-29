@@ -16,6 +16,9 @@ const CSS = `
 .vfx-ab-root {
   box-sizing: border-box;
   width: 100%;
+  height: auto;
+  flex: 0 0 auto;
+  align-self: flex-start;
   border-top: 1px solid #42222b;
   padding: 6px 2px 4px 2px;
   display: flex;
@@ -873,24 +876,51 @@ function attachAusBossTheme(nodeType, buildPanelFn, defaultSize) {
       this._vfxAutoResize?.update(false);
     });
 
-    // Live DOM-measured interactive auto-resize (Nodes 2.0 getBounding() safe)
+    // Live DOM-measured interactive auto-resize (zero wasted space in LiteGraph & Nodes 2.0)
     const minW = Math.max(320, Number(defaultSize?.[0] || 360));
     let lastAutoH = 0;
     let autoRaf = 0;
+    let settleT1 = 0;
+    let settleT2 = 0;
     const syncDomHeight = (force = false) => {
       if (!root || !root.isConnected) return;
-      const measured = Math.ceil(root.scrollHeight || root.getBoundingClientRect().height || 0);
+      const measured = Math.ceil(root.offsetHeight || root.scrollHeight || 0);
       if (measured < 60) return;
-      if (!force && Math.abs(measured - lastAutoH) <= 2) return;
+      if (!force && Math.abs(measured - lastAutoH) <= 1) return;
       lastAutoH = measured;
-      const [boundW] = getNodeBoundingSize(this, minW, measured + 54);
+      const domH = measured + 4;
+      const [boundW] = getNodeBoundingSize(this, minW, domH + 54);
       const curW = Math.max(boundW, minW);
-      if (domW) domW.computeSize = (width) => [Math.max(minW, width || curW), measured + 8];
-      const slotsH = Math.max(this.inputs?.length || 0, this.outputs?.length || 0) * 20 + 36;
-      this.setSize([curW, Math.max(measured + 54, slotsH)]);
-      this.setDirtyCanvas?.(true, true);
-      app.graph?.setDirtyCanvas?.(true, true);
-      app.canvas?.setDirty?.(true, true);
+      if (domW) {
+        domW.computeSize = (width) => [Math.max(minW, width || curW), domH];
+        if (domW.options && typeof domW.options === "object") {
+          domW.options.getMinHeight = () => domH;
+          domW.options.getHeight = () => domH;
+          domW.options.getMaxHeight = () => domH;
+        }
+        domW.computedHeight = domH;
+      }
+      const visIn = Array.isArray(this.inputs) ? this.inputs.filter((inp) => inp && !inp.widget).length : 0;
+      const visOut = Array.isArray(this.outputs) ? this.outputs.length : 0;
+      const visSlots = Math.max(visIn, visOut, 1);
+      const slotStart = Number(this.constructor?.slot_start_y || 0);
+      const exactH = slotStart + visSlots * 20 + domH + 18;
+      let targetH = exactH;
+      try {
+        if (typeof this.computeSize === "function") {
+          const cs = this.computeSize([curW, 0]);
+          if (Array.isArray(cs) && Number.isFinite(cs[1]) && cs[1] >= exactH - 12 && cs[1] <= exactH + 24) {
+            targetH = Math.ceil(cs[1]);
+          }
+        }
+      } catch (_) {}
+      const curH = Number(this.size?.[1]) || 0;
+      if (force || Math.abs(curH - targetH) > 2) {
+        this.setSize([curW, targetH]);
+        this.setDirtyCanvas?.(true, true);
+        app.graph?.setDirtyCanvas?.(true, true);
+        app.canvas?.setDirty?.(true, true);
+      }
     };
     const scheduleAutoH = (force = false) => {
       if (autoRaf) cancelAnimationFrame(autoRaf);
@@ -898,12 +928,21 @@ function attachAusBossTheme(nodeType, buildPanelFn, defaultSize) {
     };
     const ro = new ResizeObserver(() => scheduleAutoH(false));
     ro.observe(root);
-    this._vfxAutoResize = { update: scheduleAutoH, disconnect: () => { if (autoRaf) cancelAnimationFrame(autoRaf); ro.disconnect(); } };
+    this._vfxAutoResize = {
+      update: scheduleAutoH,
+      disconnect: () => {
+        if (autoRaf) cancelAnimationFrame(autoRaf);
+        if (settleT1) clearTimeout(settleT1);
+        if (settleT2) clearTimeout(settleT2);
+        ro.disconnect();
+      },
+    };
 
     syncUI();
     syncWiredOutputsWidget(this);
-    this.setSize(defaultSize);
     scheduleAutoH(true);
+    settleT1 = setTimeout(() => scheduleAutoH(true), 60);
+    settleT2 = setTimeout(() => scheduleAutoH(true), 220);
     return res;
   };
 
@@ -3160,7 +3199,443 @@ function buildSectionalPointsPanel(node) {
 }
 
 // ---------------------------------------------------------------------------
-// Register Extension for All 6 Nodes
+// Node 7 UI: GNMBodyVolumetricGuide (GNM Body v4 Target-Physique & 14-Zone 3D)
+// ---------------------------------------------------------------------------
+function buildGnmBodyGuidePanel(node) {
+  const getW = (name) => findWidget(node, name);
+  const wMode = getW("render_mode");
+  const wSelMode = getW("selection_mode");
+  const wIndices = getW("person_indices");
+  const wScale = getW("scale_factor");
+  const wShoulders = getW("shoulder_width");
+  const wVTaper = getW("torso_v_taper");
+  const wArms = getW("arm_thickness");
+  const wPc1 = getW("body_build_pc1");
+  const wPc2 = getW("body_build_pc2");
+  const wLegs = getW("leg_length");
+  const wZones = getW("selected_zones");
+  const wOrbit = getW("orbit_frames");
+  const wFov = getW("camera_fov_deg");
+  const wMatchRes = getW("match_input_resolution");
+  const wOutW = getW("output_width");
+  const wOutH = getW("output_height");
+  const wCustomRot = getW("custom_rotations_json");
+
+  [
+    wMode,
+    wSelMode,
+    wIndices,
+    wScale,
+    wShoulders,
+    wVTaper,
+    wArms,
+    wPc1,
+    wPc2,
+    wLegs,
+    wZones,
+    wOrbit,
+    wFov,
+    wMatchRes,
+    wOutW,
+    wOutH,
+    wCustomRot,
+  ].forEach(hideRealWidget);
+
+  const root = document.createElement("div");
+  root.className = "vfx-ab-root";
+
+  // --- CARD 1: Render Mode + Ground-Planted Scale Hero ---
+  const modeCard = document.createElement("div");
+  modeCard.className = "vfx-ab-card";
+
+  const modeHead = document.createElement("div");
+  modeHead.className = "vfx-ab-row";
+  const modeLbl = document.createElement("span");
+  modeLbl.className = "vfx-ab-label";
+  modeLbl.textContent = "GNM Body v4 · 3D Render Mode";
+  modeLbl.title = widgetTooltip(node, "render_mode", wMode);
+  const scaleBadge = document.createElement("span");
+  scaleBadge.className = "vfx-ab-badge";
+  scaleBadge.title = widgetTooltip(node, "scale_factor", wScale);
+  modeHead.append(modeLbl, scaleBadge);
+
+  const modeRow = document.createElement("div");
+  modeRow.className = "vfx-ab-pills";
+  const modeBtns = [
+    { val: "match_pose_track", label: "Pose Track", tip: "Retargets GNM Body per frame to tracked pose_keypoint with feet strictly ground-planted." },
+    { val: "turntable_4view_sheet", label: "4-View Sheet", tip: "Renders a 4-panel Front / Left / Back / Right (0/90/180/270°) reference sheet." },
+    { val: "turntable_360_orbit", label: "360° Orbit", tip: "Renders a smooth 360° spinning turntable sequence (orbit_frames)." },
+  ].map((opt) => {
+    const b = document.createElement("button");
+    b.type = "button";
+    b.className = "vfx-ab-pill";
+    b.textContent = opt.label;
+    b.title = opt.tip;
+    b.addEventListener("pointerdown", (e) => e.stopPropagation());
+    b.onclick = (e) => {
+      e.stopPropagation();
+      setWidgetValue(node, wMode, opt.val);
+      syncUI();
+    };
+    modeRow.appendChild(b);
+    return { ...opt, btn: b };
+  });
+
+  const heroTop = document.createElement("div");
+  heroTop.className = "vfx-ab-hero-top";
+  const heroLeft = document.createElement("div");
+  heroLeft.className = "vfx-ab-hero-left";
+
+  const sScale = makeScrubSlider({
+    label: "Planted Scale",
+    min: 0.70,
+    max: 1.50,
+    hardMin: 0.50,
+    hardMax: 2.00,
+    step: 0.01,
+    isInt: false,
+    formatVal: (v) => `${Number(v).toFixed(2)}×`,
+    getVal: () => Number(wScale?.value ?? 1.0),
+    onChange: (v) => {
+      setWidgetValue(node, wScale, v);
+      syncUI();
+    },
+    tooltip: widgetTooltip(node, "scale_factor", wScale),
+  });
+
+  const scalePresetRow = document.createElement("div");
+  scalePresetRow.className = "vfx-ab-pills";
+  const scalePresetBtns = [0.90, 1.00, 1.15, 1.25].map((sv) => {
+    const b = document.createElement("button");
+    b.type = "button";
+    b.className = "vfx-ab-pill";
+    b.textContent = `${sv.toFixed(2)}×`;
+    b.title = `Set ground-planted stature scale to ${sv.toFixed(2)}× (feet locked at y = 0).`;
+    b.addEventListener("pointerdown", (e) => e.stopPropagation());
+    b.onclick = (e) => {
+      e.stopPropagation();
+      setWidgetValue(node, wScale, sv);
+      syncUI();
+    };
+    scalePresetRow.appendChild(b);
+    return { val: sv, btn: b };
+  });
+  heroLeft.append(sScale.el, scalePresetRow);
+
+  const svgBox = document.createElement("div");
+  svgBox.className = "vfx-ab-svg-box";
+  svgBox.title = "Live ground-planted stature preview (dashed = 1.00× floor baseline, crimson = scaled height).";
+  const sil = buildSilhouetteSVG();
+  svgBox.appendChild(sil.svg);
+
+  heroTop.append(heroLeft, svgBox);
+  modeCard.append(modeHead, modeRow, heroTop);
+
+  // --- CARD 2: Target-Physique Decoupled Sliders (61 skel_* + 100 body_*) ---
+  const physCard = document.createElement("div");
+  physCard.className = "vfx-ab-card";
+
+  const physHead = document.createElement("div");
+  physHead.className = "vfx-ab-row";
+  const physLbl = document.createElement("span");
+  physLbl.className = "vfx-ab-label";
+  physLbl.textContent = "Target-Physique Sculpt (Zero Joint Shift)";
+  physLbl.title = "Combines per-bone skel_* proportions with zero-joint-shift body_* soft-tissue modes.";
+  const resetPhysBtn = document.createElement("button");
+  resetPhysBtn.type = "button";
+  resetPhysBtn.className = "vfx-ab-pill";
+  resetPhysBtn.style.flex = "0 0 auto";
+  resetPhysBtn.style.padding = "2px 8px";
+  resetPhysBtn.style.fontSize = "10px";
+  resetPhysBtn.textContent = "Reset";
+  resetPhysBtn.title = "Reset all physique proportions back to neutral 0.00.";
+  resetPhysBtn.addEventListener("pointerdown", (e) => e.stopPropagation());
+  resetPhysBtn.onclick = (e) => {
+    e.stopPropagation();
+    [wShoulders, wVTaper, wArms, wPc1, wPc2, wLegs].forEach((w) => setWidgetValue(node, w, 0.0));
+    syncUI();
+  };
+  physHead.append(physLbl, resetPhysBtn);
+
+  const fmtSigned = (v) => `${Number(v) >= 0 ? "+" : ""}${Number(v).toFixed(2)}`;
+  const pGrid1 = document.createElement("div");
+  pGrid1.className = "vfx-ab-grid2";
+  const sShoulders = makeScrubSlider({
+    label: "Shoulders",
+    min: -2.0, max: 2.0, step: 0.05, isInt: false,
+    formatVal: fmtSigned,
+    getVal: () => Number(wShoulders?.value ?? 0),
+    onChange: (v) => setWidgetValue(node, wShoulders, v),
+    tooltip: widgetTooltip(node, "shoulder_width", wShoulders),
+  });
+  const sVTaper = makeScrubSlider({
+    label: "V-Taper",
+    min: -2.0, max: 2.0, step: 0.05, isInt: false,
+    formatVal: fmtSigned,
+    getVal: () => Number(wVTaper?.value ?? 0),
+    onChange: (v) => setWidgetValue(node, wVTaper, v),
+    tooltip: widgetTooltip(node, "torso_v_taper", wVTaper),
+  });
+  pGrid1.append(sShoulders.el, sVTaper.el);
+
+  const pGrid2 = document.createElement("div");
+  pGrid2.className = "vfx-ab-grid2";
+  const sArms = makeScrubSlider({
+    label: "Arm Bulk",
+    min: -2.0, max: 2.0, step: 0.05, isInt: false,
+    formatVal: fmtSigned,
+    getVal: () => Number(wArms?.value ?? 0),
+    onChange: (v) => setWidgetValue(node, wArms, v),
+    tooltip: widgetTooltip(node, "arm_thickness", wArms),
+  });
+  const sLegs = makeScrubSlider({
+    label: "Leg Len",
+    min: -2.0, max: 2.0, step: 0.05, isInt: false,
+    formatVal: fmtSigned,
+    getVal: () => Number(wLegs?.value ?? 0),
+    onChange: (v) => setWidgetValue(node, wLegs, v),
+    tooltip: widgetTooltip(node, "leg_length", wLegs),
+  });
+  pGrid2.append(sArms.el, sLegs.el);
+
+  const pGrid3 = document.createElement("div");
+  pGrid3.className = "vfx-ab-grid2";
+  const sPc1 = makeScrubSlider({
+    label: "Build PC1",
+    min: -3.0, max: 3.0, step: 0.05, isInt: false,
+    formatVal: fmtSigned,
+    getVal: () => Number(wPc1?.value ?? 0),
+    onChange: (v) => setWidgetValue(node, wPc1, v),
+    tooltip: widgetTooltip(node, "body_build_pc1", wPc1),
+  });
+  const sPc2 = makeScrubSlider({
+    label: "Build PC2",
+    min: -3.0, max: 3.0, step: 0.05, isInt: false,
+    formatVal: fmtSigned,
+    getVal: () => Number(wPc2?.value ?? 0),
+    onChange: (v) => setWidgetValue(node, wPc2, v),
+    tooltip: widgetTooltip(node, "body_build_pc2", wPc2),
+  });
+  pGrid3.append(sPc1.el, sPc2.el);
+
+  physCard.append(physHead, pGrid1, pGrid2, pGrid3);
+
+  // --- CARD 3: 3D Z-Buffered 14-Zone Anatomical Body Map ---
+  const mapCard = document.createElement("div");
+  mapCard.className = "vfx-ab-card";
+
+  const mapHead = document.createElement("div");
+  mapHead.className = "vfx-ab-row";
+  const mapLbl = document.createElement("span");
+  mapLbl.className = "vfx-ab-label";
+  mapLbl.textContent = "3D Z-Buffered 14-Zone Mask";
+  mapLbl.title = widgetTooltip(node, "selected_zones", wZones);
+  const zBadge = document.createElement("span");
+  zBadge.className = "vfx-ab-badge";
+  zBadge.title = "Selected zones rendered into selected_zone_mask with automatic 3D foreground limb occlusion carve-out.";
+  mapHead.append(mapLbl, zBadge);
+
+  const bodyMap = makeInteractiveBodyMap({
+    mode: "include",
+    onClickZone: (zoneId) => {
+      const zSet = parseZoneSet(wZones?.value);
+      if (zSet.has(zoneId)) zSet.delete(zoneId);
+      else zSet.add(zoneId);
+      setWidgetValue(node, wZones, serializeZoneSet(zSet));
+      syncUI();
+    },
+  });
+
+  const mapWrap = document.createElement("div");
+  mapWrap.className = "vfx-ab-bodymap-wrap";
+
+  const sideCol = document.createElement("div");
+  sideCol.className = "vfx-ab-bodymap-side";
+  const presetCol = document.createElement("div");
+  presetCol.className = "vfx-ab-preset-col";
+
+  const GNM_ZONE_PRESETS = [
+    { label: "Torso + Biceps", zones: ["chest", "abs", "l_upper_arm", "r_upper_arm"], tip: "Select Chest, Abs, and Upper Arms — crossing forearms/hands automatically carve out via Z-buffer!" },
+    { label: "Upper Body", zones: ["chest", "abs", "l_upper_arm", "r_upper_arm", "l_forearm", "r_forearm"], tip: "Select Torso and full Arms (excludes Head, Hands, and Legs)." },
+    { label: "Full Body", zones: ALL_BODY_ZONES, tip: "Select all 14 anatomical body zones." },
+    { label: "Head + Neck", zones: ["head", "neck"], tip: "Isolate Head and Neck with 3D shoulder/hand foreground carve-out." },
+    { label: "Arms Only", zones: ["l_upper_arm", "r_upper_arm", "l_forearm", "r_forearm", "l_hand", "r_hand"], tip: "Isolate both Arms and Hands." },
+    { label: "Legs Only", zones: ["l_thigh", "r_thigh", "l_calf", "r_calf"], tip: "Isolate Thighs and Calves." },
+  ];
+
+  const presetBtns = GNM_ZONE_PRESETS.map((p) => {
+    const b = document.createElement("button");
+    b.type = "button";
+    b.className = "vfx-ab-preset-btn";
+    b.textContent = p.label;
+    b.title = p.tip;
+    b.addEventListener("pointerdown", (e) => e.stopPropagation());
+    b.onclick = (e) => {
+      e.stopPropagation();
+      setWidgetValue(node, wZones, serializeZoneSet(new Set(p.zones)));
+      syncUI();
+    };
+    presetCol.appendChild(b);
+    return { set: new Set(p.zones), btn: b };
+  });
+
+  const zHint = document.createElement("div");
+  zHint.className = "vfx-ab-legend";
+  zHint.innerHTML = `<span class="vfx-ab-legend-item"><span class="vfx-ab-legend-dot" style="background:#d97b8b"></span>3D Z-Buffer Carve</span>`;
+  sideCol.append(presetCol, zHint);
+  mapWrap.append(bodyMap.el, sideCol);
+  mapCard.append(mapHead, mapWrap);
+
+  // --- CARD 4: Target Person & Camera / Resolution ---
+  const camCard = document.createElement("div");
+  camCard.className = "vfx-ab-card";
+
+  const camHead = document.createElement("div");
+  camHead.className = "vfx-ab-row";
+  const camLbl = document.createElement("span");
+  camLbl.className = "vfx-ab-label";
+  camLbl.textContent = "Track Target · Camera & Canvas";
+  camLbl.title = widgetTooltip(node, "camera_fov_deg", wFov);
+  const idxInput = document.createElement("input");
+  idxInput.type = "text";
+  idxInput.className = "vfx-ab-text-input";
+  idxInput.style.width = "54px";
+  idxInput.title = widgetTooltip(node, "person_indices", wIndices);
+  idxInput.addEventListener("pointerdown", (e) => e.stopPropagation());
+  idxInput.addEventListener("keydown", (e) => e.stopPropagation());
+  idxInput.addEventListener("input", () => setWidgetValue(node, wIndices, idxInput.value));
+  camHead.append(camLbl, idxInput);
+
+  const chipRow = document.createElement("div");
+  chipRow.className = "vfx-ab-pills";
+  const cAutoMask = makeToggleChip(
+    "Auto Mask Vote",
+    () => {
+      const next = String(wSelMode?.value) === "auto_mask" ? "track_id" : "auto_mask";
+      setWidgetValue(node, wSelMode, next);
+      syncUI();
+    },
+    widgetTooltip(node, "selection_mode", wSelMode)
+  );
+  const cMatchRes = makeToggleChip(
+    "Match Input Res",
+    () => {
+      setWidgetValue(node, wMatchRes, !Boolean(wMatchRes?.value));
+      syncUI();
+    },
+    widgetTooltip(node, "match_input_resolution", wMatchRes)
+  );
+  chipRow.append(cAutoMask, cMatchRes);
+
+  const cGrid1 = document.createElement("div");
+  cGrid1.className = "vfx-ab-grid2";
+  const sFov = makeScrubSlider({
+    label: "FOV",
+    min: 20, max: 85, step: 1, isInt: false,
+    formatVal: (v) => `${Math.round(v)}°`,
+    getVal: () => Number(wFov?.value ?? 42),
+    onChange: (v) => setWidgetValue(node, wFov, v),
+    tooltip: widgetTooltip(node, "camera_fov_deg", wFov),
+  });
+  const sOrbit = makeScrubSlider({
+    label: "Orbit",
+    min: 4, max: 120, step: 1, isInt: true,
+    formatVal: (v) => `${Math.round(v)}f`,
+    getVal: () => Number(wOrbit?.value ?? 16),
+    onChange: (v) => setWidgetValue(node, wOrbit, v),
+    tooltip: widgetTooltip(node, "orbit_frames", wOrbit),
+  });
+  cGrid1.append(sFov.el, sOrbit.el);
+
+  const cGrid2 = document.createElement("div");
+  cGrid2.className = "vfx-ab-grid2";
+  const sW = makeScrubSlider({
+    label: "Width",
+    min: 256, max: 2048, hardMin: 256, hardMax: 4096, step: 8, isInt: true,
+    formatVal: (v) => `${Math.round(v)}px`,
+    getVal: () => Number(wOutW?.value ?? 1024),
+    onChange: (v) => setWidgetValue(node, wOutW, v),
+    tooltip: widgetTooltip(node, "output_width", wOutW),
+  });
+  const sH = makeScrubSlider({
+    label: "Height",
+    min: 256, max: 2048, hardMin: 256, hardMax: 4096, step: 8, isInt: true,
+    formatVal: (v) => `${Math.round(v)}px`,
+    getVal: () => Number(wOutH?.value ?? 1024),
+    onChange: (v) => setWidgetValue(node, wOutH, v),
+    tooltip: widgetTooltip(node, "output_height", wOutH),
+  });
+  cGrid2.append(sW.el, sH.el);
+
+  camCard.append(camHead, chipRow, cGrid1, cGrid2);
+  root.append(modeCard, physCard, mapCard, camCard);
+
+  const GNM_BODY_DEFAULTS = {
+    render_mode: "match_pose_track",
+    selection_mode: "track_id",
+    person_indices: "0",
+    scale_factor: 1.0,
+    shoulder_width: 0.0,
+    torso_v_taper: 0.0,
+    arm_thickness: 0.0,
+    body_build_pc1: 0.0,
+    body_build_pc2: 0.0,
+    leg_length: 0.0,
+    selected_zones: "chest,abs,l_upper_arm,r_upper_arm",
+    orbit_frames: 16,
+    camera_fov_deg: 42.0,
+    match_input_resolution: true,
+    output_width: 1024,
+    output_height: 1024,
+    custom_rotations_json: "",
+  };
+
+  const syncUI = () => {
+    sanitizeWidgets(node, GNM_BODY_DEFAULTS);
+    const rm = String(wMode?.value || "match_pose_track");
+    modeBtns.forEach(({ val, btn }) => btn.classList.toggle("active", rm === val));
+
+    const sc = Number(wScale?.value ?? 1.0);
+    scaleBadge.textContent = `${sc.toFixed(2)}×`;
+    sScale.render(sc);
+    sil.updateScale(sc);
+    scalePresetBtns.forEach(({ val, btn }) => btn.classList.toggle("active", Math.abs(sc - val) < 0.005));
+
+    sShoulders.render(Number(wShoulders?.value ?? 0));
+    sVTaper.render(Number(wVTaper?.value ?? 0));
+    sArms.render(Number(wArms?.value ?? 0));
+    sLegs.render(Number(wLegs?.value ?? 0));
+    sPc1.render(Number(wPc1?.value ?? 0));
+    sPc2.render(Number(wPc2?.value ?? 0));
+
+    const zSet = parseZoneSet(wZones?.value);
+    zBadge.textContent = `${zSet.size}/14 Zones`;
+    bodyMap.renderStates(zSet);
+    presetBtns.forEach(({ set, btn }) => btn.classList.toggle("active", setsEqual(zSet, set)));
+
+    const isPose = rm === "match_pose_track";
+    const isOrbit = rm === "turntable_360_orbit";
+    const matchRes = Boolean(wMatchRes?.value);
+    idxInput.value = String(wIndices?.value ?? "0");
+    idxInput.classList.toggle("vfx-ab-dim", !isPose || String(wSelMode?.value) === "auto_mask");
+    cAutoMask.classList.toggle("on", String(wSelMode?.value) === "auto_mask");
+    cAutoMask.classList.toggle("vfx-ab-dim", !isPose);
+    cMatchRes.classList.toggle("on", matchRes);
+    cMatchRes.classList.toggle("vfx-ab-dim", !isPose);
+    sOrbit.el.classList.toggle("vfx-ab-dim", !isOrbit);
+    cGrid2.classList.toggle("vfx-ab-dim", isPose && matchRes);
+
+    sFov.render(Number(wFov?.value ?? 42));
+    sOrbit.render(Number(wOrbit?.value ?? 16));
+    sW.render(Number(wOutW?.value ?? 1024));
+    sH.render(Number(wOutH?.value ?? 1024));
+  };
+
+  return { root, syncUI, minHeight: 610 };
+}
+
+// ---------------------------------------------------------------------------
+// Register Extension for All 7 Nodes
 // ---------------------------------------------------------------------------
 const _POSE_LAZY_NODES = new Set([
   "FootAnchoredPoseAndMaskScale",
@@ -3201,6 +3676,8 @@ app.registerExtension({
       attachAusBossTheme(nodeType, buildBodyZonePanel, [385, 690]);
     } else if (nodeData.name === "PoseToSectionalPoints") {
       attachAusBossTheme(nodeType, buildSectionalPointsPanel, [385, 685]);
+    } else if (nodeData.name === "GNMBodyVolumetricGuide") {
+      attachAusBossTheme(nodeType, buildGnmBodyGuidePanel, [395, 680]);
     }
   },
 });
